@@ -3,10 +3,11 @@
 
 #define TARGET_LOADER_BASE      0x20000000u
 #define TARGET_LOADER_CODE_MAX  0x600u
-#define TARGET_LOADER_DATA      0x20000600u
-#define TARGET_LOADER_MAILBOX   0x20000700u
-#define TARGET_LOADER_STACK     0x20000C00u
-#define TARGET_LOADER_MAX       256u
+#define TARGET_LOADER_MAILBOX   0x20000600u
+#define TARGET_LOADER_STACK     0x20000A00u
+#define TARGET_LOADER_DATA      0x20000A00u
+#define TARGET_LOADER_MAX       12288u
+#define TARGET_LOADER_DATA_END  (TARGET_LOADER_DATA + TARGET_LOADER_MAX)
 #define TARGET_FLASH_BASE       0x08000000u
 #define TARGET_VERIFY_CHUNK     1024u
 
@@ -18,8 +19,12 @@
  *   word 4: out_value  = CRC32 written before publishing word 0 result
  *
  * Completion written to word 0:
- *   RESULT_TAG | (status << 9) | completed_bytes
+ *   RESULT_TAG | ((status & 0x7) << 13) | ((completed_bytes >> 1) & 0x1fff)
+ * Supports even write lengths up to 16382 bytes (12KiB max active).
  */
+#define TARGET_RESULT_STATUS_SHIFT    13u
+#define TARGET_RESULT_STATUS_MASK     0x7u
+#define TARGET_RESULT_HALFWORDS_MASK  0x1fffu
 #define TARGET_OP_SHIFT         28u
 #define TARGET_OP_WRITE         0u
 #define TARGET_OP_ERASE         1u

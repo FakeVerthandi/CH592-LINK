@@ -2,6 +2,7 @@ obj/
 __pycache__/
 *.pyc
 firmware/CH592-LINK-0.4.4.hex
+firmware/CH592-LINK-0.5.0.hex
 test_firmware/*
 !test_firmware/*.bin
 !test_firmware/*.hex

@@ -25,9 +25,28 @@
 #define POLL_WRITE   65536u
 #define POLL_ERASE   4000000u
 
+static const uint32_t crc32_nib[16] = {
+    0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
+    0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
+    0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
+    0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu
+};
+
 static uint32_t make_result(uint32_t tag, unsigned status, unsigned completed)
 {
-    return tag | (status << 9) | (completed & 0x1ffu);
+    return tag | ((status & TARGET_RESULT_STATUS_MASK) << TARGET_RESULT_STATUS_SHIFT) |
+           ((completed >> 1) & TARGET_RESULT_HALFWORDS_MASK);
+}
+
+static uint32_t calc_flash_crc32(uint32_t offset, unsigned length)
+{
+    uint32_t crc = UINT32_MAX;
+    for (unsigned i = 0; i < length; ++i) {
+        crc ^= FLASH_BYTE(offset + i);
+        crc = (crc >> 4) ^ crc32_nib[crc & 0xfu];
+        crc = (crc >> 4) ^ crc32_nib[crc & 0xfu];
+    }
+    return crc ^ UINT32_MAX;
 }
 
 static unsigned wait_status(unsigned mask, unsigned limit)
@@ -90,11 +109,11 @@ static uint32_t erase_page(unsigned flags, unsigned page_bytes, uint32_t offset,
     return make_result(TARGET_RESULT_ERASE_TAG, status, 0);
 }
 
-static uint32_t program_block(unsigned flags, unsigned count, uint32_t offset, uint32_t flash_size)
+static uint32_t program_block(unsigned flags, unsigned count, uint32_t offset,
+                              uint32_t flash_size, volatile uint32_t *out_crc)
 {
     if (!count || count > TARGET_LOADER_MAX || ((offset | count) & 1u) ||
-        offset >= flash_size || count > flash_size - offset ||
-        count > TARGET_VERIFY_CHUNK - (offset & (TARGET_VERIFY_CHUNK - 1u)))
+        offset >= flash_size || count > flash_size - offset)
         return make_result(TARGET_RESULT_WRITE_TAG, TARGET_LOADER_BAD_REQUEST, 0);
     if ((READ_RCC_CR() & 3u) != 3u)
         return make_result(TARGET_RESULT_WRITE_TAG, TARGET_LOADER_CLOCK_OFF, 0);
@@ -130,6 +149,9 @@ static uint32_t program_block(unsigned flags, unsigned count, uint32_t offset, u
 
     WRITE_CR(LOCK);
     if (!(READ_FLASH_CR() & LOCK)) status = TARGET_LOADER_LOCKED;
+    if (status == TARGET_LOADER_DONE) {
+        *out_crc = calc_flash_crc32(offset, count);
+    }
     return make_result(TARGET_RESULT_WRITE_TAG, status, completed);
 }
 
@@ -146,13 +168,7 @@ static uint32_t verify_chunk(unsigned flags, unsigned length, uint32_t offset,
     if (!(READ_FLASH_CR() & LOCK))
         return make_result(TARGET_RESULT_VERIFY_TAG, TARGET_LOADER_LOCKED, 0);
 
-    uint32_t crc = UINT32_MAX;
-    for (unsigned i = 0; i < length; ++i) {
-        crc ^= FLASH_BYTE(offset + i);
-        for (unsigned bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0);
-    }
-    *out_crc = crc ^ UINT32_MAX;
+    *out_crc = calc_flash_crc32(offset, length);
     return make_result(TARGET_RESULT_VERIFY_TAG, TARGET_LOADER_DONE, 0);
 }
 
@@ -175,7 +191,7 @@ __attribute__((used)) static void loader_work(void)
                        TARGET_RESULT_WRITE_TAG;
         status = make_result(tag, TARGET_LOADER_BAD_REQUEST, 0);
     } else if (op == TARGET_OP_WRITE) {
-        status = program_block(flags, arg0, offset, flash_size);
+        status = program_block(flags, arg0, offset, flash_size, &mailbox[4]);
     } else if (op == TARGET_OP_ERASE) {
         status = erase_page(flags, arg0, offset, flash_size);
     } else if (op == TARGET_OP_VERIFY) {

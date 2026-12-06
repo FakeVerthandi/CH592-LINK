@@ -132,3 +132,21 @@ uint8_t link_target_db_write_ok(const link_target_active_t *target,
     if (((address & (LINK_TARGET_VERIFY_CHUNK - 1u)) + count) > LINK_TARGET_VERIFY_CHUNK) return 0;
     return 1;
 }
+
+uint16_t link_target_db_stream_max(const link_target_active_t *target)
+{
+    if (!target || !target->desc) return 2048u;
+    if (target->sram_kb >= 20u) return 12288u;
+    if (target->sram_kb >= 16u) return 8192u;
+    return 4096u;
+}
+
+uint8_t link_target_db_stream_write_ok(const link_target_active_t *target,
+                                       uint32_t address,
+                                       uint16_t count)
+{
+    if (!link_target_db_range_ok(target, address, count)) return 0;
+    if (!count || count > link_target_db_stream_max(target)) return 0;
+    if ((address & 1u) != 0u || (count & 1u) != 0u) return 0;
+    return 1;
+}

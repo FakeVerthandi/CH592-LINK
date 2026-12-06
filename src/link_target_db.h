@@ -61,5 +61,9 @@ uint8_t link_target_db_range_ok(const link_target_active_t *target,
 uint8_t link_target_db_write_ok(const link_target_active_t *target,
                                 uint32_t address,
                                 uint16_t count);
+uint16_t link_target_db_stream_max(const link_target_active_t *target);
+uint8_t link_target_db_stream_write_ok(const link_target_active_t *target,
+                                       uint32_t address,
+                                       uint16_t count);
 
 #endif

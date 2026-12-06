@@ -881,6 +881,18 @@ input[type=file]:disabled::file-selector-button {
   border-left: 1px solid var(--line);
 }
 
+.debug-panel {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-md);
+  background: rgba(47, 59, 55, 0.03);
+}
+
+.debug-panel[hidden] {
+  display: none;
+}
+
 /* ==========================================================================
    烧录与校验
    ========================================================================== */

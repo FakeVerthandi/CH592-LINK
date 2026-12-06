@@ -1,40 +1,16 @@
 #ifndef CH592_LINK_CONFIG_H
 #define CH592_LINK_CONFIG_H
 
-/*
- * Keep the proven WCH USB backend as the default while CherryUSB is being
- * brought up. Set this to 1 only for dedicated CherryUSB enumeration tests.
- */
-#ifndef LINK_USB_USE_CHERRYUSB
-#define LINK_USB_USE_CHERRYUSB 0
-#endif
+/* Single source of truth for firmware version reported over USB DAP and BLE INFO. */
+#define LINK_FW_VER_MAJOR  0u
+#define LINK_FW_VER_MINOR  6u
+#define LINK_FW_VER_PATCH  3u
+#define LINK_BLE_PROTO_VER 2u
 
-#ifndef LINK_BLE_ENABLE
-#define LINK_BLE_ENABLE 0
-#endif
-
-#ifndef LINK_BLE_SWD_WORD_IO
-#define LINK_BLE_SWD_WORD_IO 0
-#endif
-#ifndef LINK_S9_FAST_CLOCK
-#define LINK_S9_FAST_CLOCK 0
-#endif
-#ifndef LINK_BLE_TWO_WRITES
-#define LINK_BLE_TWO_WRITES 0
-#endif
-#define LINK_BLE_WIDE_FRAME 139u
-#ifndef LINK_USB_DRW_WORD_IO
-#define LINK_USB_DRW_WORD_IO 0
-#endif
-
-#ifndef LINK_BLE_SRAM_WRITE
-#define LINK_BLE_SRAM_WRITE 0
-#endif
-
-/* Disabled by default so Cortex-M3/M4 targets report real CPUID/ROM tables. */
-#ifndef LINK_SWD_SYNTHETIC_M3_IDS
-#define LINK_SWD_SYNTHETIC_M3_IDS 0
-#endif
+/* BLE ATT frame and streaming bounds (BLE_BUFF_MAX_LEN 516 -> ATT MTU 512 -> max value 509B). */
+#define LINK_BLE_WIDE_FRAME       139u
+#define LINK_BLE_MAX_ATT_VALUE    509u
+#define LINK_BLE_STREAM_BLOCK_MAX 12288u
 
 /* 1 = CH592 hardware SPI0 + GPIO hybrid SWD (PA13=SCK, PA15=DIO 2-wire or PA14+PA15 3-wire);
  * 0 = original pure software GPIO SWD on PA4(DIO)/PA5(SCK). */
@@ -52,6 +28,12 @@
  * leaving DATA[31] stable on SWDIO right after clock 43 falling edge. */
 #ifndef CONFIG_SWD_SPI_RX_SHIFT1
 #define CONFIG_SWD_SPI_RX_SHIFT1 1
+#endif
+
+#if CONFIG_SWD_HW_SPI
+#define LINK_DAP_FW_VER_STR "0.6.3-spi"
+#else
+#define LINK_DAP_FW_VER_STR "0.6.3-gpio"
 #endif
 
 #endif

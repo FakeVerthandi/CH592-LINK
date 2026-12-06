@@ -6,13 +6,17 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
   const UUID = Object.freeze({service: '7e2a0001-6e7d-4b6b-9e54-2b3c59210000', rx: '7e2a0002-6e7d-4b6b-9e54-2b3c59210000', tx: '7e2a0003-6e7d-4b6b-9e54-2b3c59210000'});
-  const CMD = Object.freeze({INFO: 1, ATTACH: 2, ERASE: 3, WRITE: 4, READ: 5, RUN: 6, RELEASE: 7, ABORT: 8, DIAG: 9, LINK_STATUS: 10, DISCONNECT: 11, CAPS: 12, PAGE_CRC: 13, WRITE_PROFILE: 14});
-  const CAP_PAGE_CRC = 1, CAP_MULTI_TARGET = 2, CAP_LOADER_ERASE = 4;
+  const CMD = Object.freeze({
+    INFO: 1, ATTACH: 2, ERASE: 3, WRITE: 4, READ: 5, RUN: 6, RELEASE: 7, ABORT: 8, DIAG: 9,
+    LINK_STATUS: 10, DISCONNECT: 11, CAPS: 12, PAGE_CRC: 13, WRITE_PROFILE: 14,
+    LINK_EXT: 15, STREAM_START: 16, STREAM_COMMIT: 17, STREAM_END: 18
+  });
+  const CAP_PAGE_CRC = 1, CAP_MULTI_TARGET = 2, CAP_LOADER_ERASE = 4, CAP_STREAM_WRITE = 8;
   const FAMILY = Object.freeze({1: 'STM32F1', 2: 'STM32F3', 3: 'STM32F4'});
   const ERASE_MODEL = Object.freeze({UNIFORM_PAGE: 1, STM32F4_SINGLE: 2});
-  const BASE = 0x08000000, SRAM_BASE = 0x20000000, MAX_FLASH = 1024 * 1024, VERIFY_CHUNK = 1024, CHUNK = 256;
+  const BASE = 0x08000000, SRAM_BASE = 0x20000000, MAX_FLASH = 1024 * 1024, VERIFY_CHUNK = 1024, CHUNK = 256, STREAM_BLOCK = 12288;
   const PAGE = VERIFY_CHUNK, SIZE = MAX_FLASH;
-  const STATUS = ['成功', '命令或参数错误', '烧录会话被占用（请先断开 USB 调试会话）', '目标尚未连接', '目标型号不受支持', 'SWD 访问失败', 'Flash 擦写失败', '目标操作超时', '操作已中止'];
+  const STATUS = ['成功', '命令或参数错误', '烧录会话被占用（请先断开 USB 调试会话）', '目标尚未连接', '目标型号不受支持', 'SWD 访问失败', 'Flash 擦写失败', '目标操作超时', '操作已中止', '流式块接收不完整或校验失败（需重传该块）'];
   const hex = n => '0x' + (n >>> 0).toString(16).toUpperCase().padStart(8, '0');
   const u16 = (a, o = 0) => a[o] | (a[o + 1] << 8);
   const u32 = (a, o = 0) => (a[o] | (a[o + 1] << 8) | (a[o + 2] << 16) | (a[o + 3] << 24)) >>> 0;
@@ -46,7 +50,7 @@
   }
   function fragments(seq, message, frameBytes = 20) {
     if (!seq || seq > 65535) throw Error('序号错误');
-    if (![20, 139].includes(frameBytes)) throw Error('分片长度超出范围');
+    if (!Number.isInteger(frameBytes) || frameBytes < 20 || frameBytes > 512) throw Error('分片长度超出范围');
     const capacity = frameBytes - 6;
     const out = [];
     for (let off = 0; off < message.length;) {
@@ -72,6 +76,18 @@
       this.fastQualified = false;
       this.fenceInterval = 16;
       this.writeFrameBytes = 20;
+      this.streamFrameBytes = 20;
+    }
+    async sendStreamFrame(blockId, offset, data, flags = 0) {
+      if (this.closed) throw Error('连接已失效，停止流式发送');
+      const chunk = bytes(data);
+      const frame = new Uint8Array(6 + chunk.length);
+      frame[0] = 0; frame[1] = 0;
+      frame[2] = blockId & 0xFF;
+      frame[3] = flags & 0xFF;
+      put16(frame, 4, offset);
+      frame.set(chunk, 6);
+      await this.rx.writeValueWithoutResponse(frame);
     }
     setFastData(enabled, interval = this.fenceInterval) {
       if (this.active) throw Error('请等待当前命令结束后切换传输模式');
@@ -94,7 +110,7 @@
       try {
         const a = bytes(value), p = this.pending;
         if (!p) throw Error('收到无对应请求的通知');
-        if (a.length < 7 || a.length > 20) throw Error('通知分片长度错误');
+        if (a.length < 7 || a.length > 512) throw Error('通知分片长度错误');
         const seq = u16(a), offset = u16(a, 2), total = u16(a, 4);
         if (seq !== p.seq || !seq || total < 10 || total > 274 || offset !== p.offset || offset + a.length - 6 > total) throw Error('通知分片序号、偏移或长度错误');
         if (!p.buffer) p.buffer = new Uint8Array(total);
@@ -110,13 +126,15 @@
         }
       } catch (error) { this.fail(error); }
     }
-    async request(cmd, payload = new Uint8Array()) {
+    async request(cmd, payload = new Uint8Array(), {noRsp = false, timeoutMs = null} = {}) {
       if (this.closed) throw Error('连接已失效，请重新连接并开始新会话');
       if (this.active || this.pending) throw Error('已有命令正在执行');
       if (this.seq === 65535) { this.fail(Error('会话序号已用完，请重新连接')); throw Error('会话序号已用完'); }
       const seq = ++this.seq, body = new Uint8Array(1 + payload.length); body[0] = cmd; body.set(payload, 1);
       const message = pack(body);
-      const frames = fragments(seq, message, cmd === CMD.WRITE ? this.writeFrameBytes : 20);
+      const frameLimit = cmd === CMD.WRITE ? this.writeFrameBytes
+        : (cmd === CMD.STREAM_COMMIT && this.streamFrameBytes > 20 ? Math.min(this.streamFrameBytes, 509) : 20);
+      const frames = fragments(seq, message, frameLimit);
       const transfer = {cmd, seq, total: frames.length, submitted: 0, offset: 0, mode: '', phase: '准备发送'};
       this.lastTransfer = transfer;
       this.active = true;
@@ -125,31 +143,28 @@
         pending = {seq, cmd, resolve, reject, offset: 0, buffer: null};
         this.pending = pending;
       });
+      const waitMs = timeoutMs ?? this.timeoutMs;
       const deadline = new Promise((resolve, reject) => {
         timer = setTimeout(() => {
           const context = this.probeActive ? '传输自检超时；此请求不擦写 STM32，请重新连接' : '等待设备应答或 GATT 写入确认超时；执行结果未知，请重新连接后重新烧录';
           const error = Error(`${context}；命令 ${hex(cmd)}，序号 ${seq}，已提交 ${transfer.submitted}/${transfer.total} 片，当前偏移 ${transfer.offset}，${transfer.mode}，${transfer.phase}`);
           this.fail(error); reject(error);
-        }, this.timeoutMs);
+        }, waitMs);
         pending.timer = timer;
       });
       const send = async () => {
         const timing = cmd === CMD.WRITE ? {commands:0, requests:0, commandMs:0, requestMs:0, tailMs:0} : null;
         if (timing) transfer.timing = timing;
+        const sendNoRsp = noRsp && this.supportsFastData;
         for (const [index, frame] of frames.entries()) {
           if (this.closed) throw Error('连接已失效，停止发送');
-          // Bound the number of queued commands on the legacy ATT channel.
-          // A periodic Write Request confirms the
-          // fragment stream has reached the receiver; the final fragment also
-          // uses a Request. Flash completion still needs the protocol response.
-          const fence = this.writeFrameBytes > 20 || (index + 1) % this.fenceInterval === 0 || index === frames.length - 1;
+          const fence = !sendNoRsp && (this.writeFrameBytes > 20 || (index + 1) % this.fenceInterval === 0 || index === frames.length - 1);
           transfer.offset = u16(frame, 2); transfer.phase = '等待 GATT 返回';
-          transfer.mode = cmd === CMD.WRITE && this.fastData && !fence ? 'Write Command' : this.rx.writeMode === 'legacy' ? 'writeValue（兼容）' : 'Write Request';
+          transfer.mode = (sendNoRsp || (cmd === CMD.WRITE && this.fastData && !fence)) ? 'Write Command' : this.rx.writeMode === 'legacy' ? 'writeValue（兼容）' : 'Write Request';
           const began = timing && nowMs();
-          if (cmd === CMD.WRITE && this.fastData && !fence) {
+          if (sendNoRsp || (cmd === CMD.WRITE && this.fastData && !fence)) {
             await this.rx.writeValueWithoutResponse(frame);
-            timing.commandMs += nowMs() - began;
-            timing.commands++;
+            if (timing) { timing.commandMs += nowMs() - began; timing.commands++; }
           } else {
             await this.rx.writeValueWithResponse(frame);
             if (timing) {
@@ -414,6 +429,29 @@
     return `连接间隔 ${(d.interval * 1.25).toFixed(2)}ms，延迟 ${d.latency}，监督超时 ${d.timeout * 10}ms；` +
       `累计断连 ${d.disconnects} 次；${previous}；广播恢复请求 ${d.advertisingAttempts} 次，最近状态 ${hex(d.advertisingStatus)}`;
   }
+  function decodeLinkExt(p) {
+    if ((p.length !== 20 && p.length !== 25) || p[0] !== 1) throw Error('扩展蓝牙状态格式或版本不匹配');
+    return {
+      txPhy: p[1], rxPhy: p[2], flags: p[3],
+      largeNotify: !!(p[3] & 1), paramUpdateSent: !!(p[3] & 2), phyUpdateSent: !!(p[3] & 4),
+      mtu: u16(p, 4), interval: u16(p, 6), rxFrameLimit: u16(p, 8),
+      streamBlocks: u32(p, 10), streamRetries: u16(p, 14), streamDrops: u16(p, 16),
+      lastStreamErr: p[18], notifyPayloadMax: p[19],
+      dleTx: p.length >= 25 ? u16(p, 20) : null,
+      dleRx: p.length >= 25 ? u16(p, 22) : null,
+      dleStatus: p.length >= 25 ? p[24] : null
+    };
+  }
+  function formatPhy(code) { return code === 2 ? '2M' : code === 1 ? '1M' : code === 3 ? 'Coded' : `${code}`; }
+  function formatLinkExt(d) {
+    const errNames = ['无', '未启动流', '设备忙', '块号错', '偏移错', '长度错', 'CRC错', 'SWD错'];
+    const phyTag = (d.flags & 8) ? '' : ' (未收到更新事件)';
+    const dleStr = d.dleTx != null ? ` · DLE TX ${d.dleTx} / RX ${d.dleRx}B (st=${d.dleStatus})` : '';
+    return `CI ${(d.interval * 1.25).toFixed(2)}ms · MTU ${d.mtu} (RX ${d.rxFrameLimit}B / Notify ${d.notifyPayloadMax}B) · ` +
+      `PHY TX ${formatPhy(d.txPhy)} / RX ${formatPhy(d.rxPhy)}${phyTag}${dleStr} · ` +
+      `流式 ${d.streamBlocks} 块 / 重传 ${d.streamRetries} / 丢包 ${d.streamDrops}` +
+      (d.lastStreamErr ? `（最近错：${errNames[d.lastStreamErr] || d.lastStreamErr}）` : '');
+  }
   class Programmer {
     constructor(transport, {log = () => {}, progress = () => {}, features = {diagnostic: true}} = {}) {
       this.transport = transport; this.log = log; this.progress = progress;
@@ -446,11 +484,38 @@
       const result = formatLinkStatus(state);
       this.log('蓝牙状态：' + result); return result;
     }
-    async configureWriteProfile(clockMHz, twoWrites) {
-      if (![0, 2, 5].includes(clockMHz)) throw Error('不支持的 SWCLK 档位');
-      const payload = twoWrites ? Uint8Array.of(clockMHz, 139) : Uint8Array.of(clockMHz);
+    async linkExt(reqMinCi = 0, reqMaxCi = 0) {
+      try {
+        const payload = reqMinCi >= 6 ? Uint8Array.of(reqMinCi & 0xFF, reqMinCi >>> 8, (reqMaxCi || reqMinCi) & 0xFF, (reqMaxCi || reqMinCi) >>> 8) : new Uint8Array();
+        const state = decodeLinkExt(await this.transport.request(CMD.LINK_EXT, payload));
+        this.lastLinkExt = state;
+        const result = formatLinkExt(state);
+        this.log((reqMinCi >= 6 ? `已请求 CI ${(reqMinCi * 1.25).toFixed(2)}ms；` : '') + '链路扩展：' + result);
+        return {state, text: result};
+      } catch (error) {
+        if (error instanceof ProtocolError && error.status === 1) return null;
+        throw error;
+      }
+    }
+    async configureWriteProfile(clockMHz, modeOrTwoWrites, {largeNotify = true} = {}) {
+      if (![0, 2, 5, 10].includes(clockMHz)) throw Error('不支持的 SWCLK 档位');
+      const isStream = modeOrTwoWrites === 'stream';
+      const twoWrites = modeOrTwoWrites === true || modeOrTwoWrites === 'two';
+      const payload = isStream
+        ? Uint8Array.of(clockMHz, 244, largeNotify ? 1 : 0)
+        : twoWrites
+          ? Uint8Array.of(clockMHz, 139)
+          : Uint8Array.of(clockMHz);
       const reply = await this.transport.request(CMD.WRITE_PROFILE, payload);
-      if (reply.length !== 1 || reply[0] < 20 || reply[0] > (twoWrites ? 139 : 64)) throw Error('设备报告的写帧长度无效');
+      const capMax = isStream ? 244 : (twoWrites ? 139 : 64);
+      if (reply.length !== 1 || reply[0] < 20 || reply[0] > capMax) throw Error('设备报告的写帧长度无效');
+      if (isStream) {
+        this.transport.streamFrameBytes = reply[0];
+        this.transport.writeFrameBytes = 20;
+        this.transport.fastQualified = true;
+        this.log(`SWCLK 请求 ${clockMHz ? clockMHz + 'MHz' : '250kHz'}，流式帧上限 ${reply[0]}B${largeNotify ? '，已启用大包 Notify' : ''}`);
+        return reply[0];
+      }
       if (twoWrites && reply[0] < 139) {
         this.transport.fastQualified = false;
         this.transport.writeFrameBytes = 20;
@@ -460,8 +525,9 @@
       if (frameBytes !== this.transport.writeFrameBytes) this.transport.fastQualified = false;
       this.transport.writeFrameBytes = frameBytes;
       this.log(`SWCLK 请求 ${clockMHz ? clockMHz + 'MHz' : '250kHz'}，目标停机寄存器读回通过；本次配置报告上限 ${reply[0]}B，本次使用 ${frameBytes}B`);
+      return reply[0];
     }
-    async testTransfer() {
+    async testTransfer({stream = false} = {}) {
       if (this.busy || this.transport.active) throw Error('请等待当前操作完成');
       if (!this.attached) throw Error('请先连接并识别目标');
       this.busy = true;
@@ -470,6 +536,34 @@
       const originalTimeout = this.transport.timeoutMs;
       if (Number.isFinite(originalTimeout)) this.transport.timeoutMs = Math.min(originalTimeout, 6000);
       try {
+        if (stream) {
+          this.log('开始流式通道自检：验证流式启动（最高 12KiB）与越界地址拦截；不擦写 STM32');
+          const startReply = await this.transport.request(CMD.STREAM_START, Uint8Array.of(STREAM_BLOCK & 0xFF, STREAM_BLOCK >>> 8));
+          const maxBlk = u16(startReply, 0), rxLim = u16(startReply, 2), blkId = startReply[4];
+          const probe = new Uint8Array(64);
+          for (let i = 0; i < probe.length; i++) probe[i] = (i * 29 + 0x5a) & 255;
+          await this.transport.sendStreamFrame(blkId, 0, probe);
+          const commit = new Uint8Array(12);
+          commit[0] = blkId; commit[1] = 1; put32(commit, 2, 0); put16(commit, 6, probe.length); put32(commit, 8, crc32(probe));
+          let rejected = false;
+          try {
+            await this.transport.request(CMD.STREAM_COMMIT, commit);
+          } catch (error) {
+            if (error instanceof ProtocolError && error.status === 1) rejected = true;
+            else throw error;
+          } finally {
+            if (!this.transport.closed) {
+              try { await this.transport.request(CMD.STREAM_END); } catch (_) {}
+            }
+          }
+          if (!rejected) {
+            this.transport.fail(Error('流式自检异常：设备未拒绝越界地址，请停止操作'));
+            throw Error('流式自检异常：设备未拒绝越界地址');
+          }
+          this.transport.fastQualified = true;
+          this.log(`流式自检通过：最大块 ${maxBlk}B，单帧上限 ${rxLim}B，越界提交已安全拒绝；未擦写 STM32`);
+          return;
+        }
         // In the supported firmware, address validation precedes unlock or
         // any SWD operation. Zero is outside Flash. A full-size block exercises
         // exactly the WRITE framing path and must return RES_PARAM.
@@ -492,7 +586,8 @@
         throw Error('传输自检异常：设备未拒绝越界地址');
       } finally { this.busy = false; this.transport.probeActive = false; this.transport.timeoutMs = originalTimeout; }
     }
-    writeModeDescription() {
+    writeModeDescription(stream = false) {
+      if (stream) return `极速流式 ${Math.round((this.lastStreamBlock || STREAM_BLOCK) / 1024)}KiB（单帧 ${this.transport.streamFrameBytes}B 无应答写 + 块内联 CRC32）`;
       if (this.transport.writeFrameBytes > 20) return '139B 有应答写，256B 满块两次确认';
       if (!this.transport.fastData) return '20B 保守发送，逐片写确认';
       return `混合发送，每${this.transport.fenceInterval}片及末片写确认`;
@@ -510,17 +605,23 @@
         throw Error('已停止后续擦写；目标可能包含不完整镜像，请重新开始烧录');
       }
     }
-    async supportsPageCrc() {
-      if (this.pageCrcSupported !== undefined) return this.pageCrcSupported;
+    async getCapabilities() {
+      if (this.capabilities !== undefined) return this.capabilities;
       try {
         const capabilities = await this.transport.request(CMD.CAPS);
         if (capabilities.length !== 1) throw Error('固件能力应答长度错误');
-        this.pageCrcSupported = !!(capabilities[0] & CAP_PAGE_CRC);
+        this.capabilities = capabilities[0];
       } catch (error) {
         if (!(error instanceof ProtocolError) || error.status !== 1) throw error;
-        this.pageCrcSupported = false;
+        this.capabilities = 0;
       }
-      return this.pageCrcSupported;
+      return this.capabilities;
+    }
+    async supportsPageCrc() {
+      return !!((await this.getCapabilities()) & CAP_PAGE_CRC);
+    }
+    async supportsStreamWrite() {
+      return !!((await this.getCapabilities()) & CAP_STREAM_WRITE) && this.transport.supportsFastData;
     }
     async readVerifiedPage(image, page, readback, onChunk = () => {}) {
       for (let off = 0; off < PAGE; off += CHUNK) {
@@ -547,10 +648,12 @@
       await this.readVerifiedPage(image, page);
       throw Error(`页 CRC32 与逐字节结果不一致：${hex(page)}，校验未通过`);
     }
-    async flash(image, {verify = 'full'} = {}) {
+    async flash(image, {verify = 'full', stream = false, streamBlockBytes = 0, commitNoRsp = true, streamPaceMs = 0, extraPageCrc = false} = {}) {
       if (this.busy) throw Error('烧录正在执行');
       if (!this.attached || !this.target) throw Error('请先连接并识别目标');
-      if ((this.transport.fastData || this.transport.writeFrameBytes > 20) && !this.transport.fastQualified) throw Error('本次快传尚未通过自检；请先测试传输或选择保守发送模式');
+      if (!stream && (this.transport.fastData || this.transport.writeFrameBytes > 20) && !this.transport.fastQualified) {
+        throw Error('本次快传尚未通过自检；请先测试传输或选择保守发送模式');
+      }
       const target = this.target;
       const plan = planImageForTarget(image, target);
       this.busy = true; this.stopRequested = false; this.readback = null; this.metrics = null;
@@ -561,7 +664,7 @@
         return {page: block, pageOff: blockOff, first: first & ~1, last: (last + 1) & ~1};
       });
       const writeTotal = writeRanges.reduce((sum, r) => sum + r.last - r.first, 0);
-      const writeTiming = {blocks:0, commands:0, requests:0, commandMs:0, requestMs:0, tailMs:0};
+      const writeTiming = {blocks:0, commands:0, requests:0, commandMs:0, requestMs:0, tailMs:0, retries:0, frames:0};
       let transmitted = 0;
       try {
         const pageCrc = verify === 'auto' && await this.supportsPageCrc();
@@ -578,59 +681,161 @@
           await this.transport.request(CMD.ERASE, addressPayload(unit.address));
         }
         const afterErase = nowMs();
-        for (const {page, pageOff, first, last} of writeRanges) {
-          for (let off = first; off < last; off += CHUNK) {
-            await this.checkpoint();
-            const count = Math.min(CHUNK, last - off), address = page + off;
-            const data = image.data.subarray(pageOff + off, pageOff + off + count);
-            if (data.some(b => b !== 0xFF)) {
-              const p = new Uint8Array(4 + count); put32(p, 0, address); p.set(data, 4);
-              await this.transport.request(CMD.WRITE, p);
-              const timing = this.transport.lastTransfer?.timing;
-              if (timing) {
-                writeTiming.blocks++;
-                for (const key of ['commands','requests','commandMs','requestMs','tailMs']) writeTiming[key] += timing[key];
-              }
-              transmitted += count;
+
+        if (stream) {
+          const reqBlk = Number(streamBlockBytes) || 0;
+          const startPayload = reqBlk ? Uint8Array.of(reqBlk & 0xFF, reqBlk >>> 8) : new Uint8Array();
+          const startReply = await this.transport.request(CMD.STREAM_START, startPayload);
+          if (startReply.length !== 5) throw Error('流式启动应答长度错误');
+          const maxBlock = u16(startReply, 0), rxFrame = u16(startReply, 2);
+          let blockId = startReply[4];
+          // 488B payload + 6B hdr = 494B ATT = 501B L2CAP <= 2 x 251B DLE PDUs (avoids 11B 3rd PDU waste!).
+          const chunkCap = rxFrame >= 494 ? 488 : Math.max(12, Math.min(236, (rxFrame - 6) & ~3));
+          this.transport.streamFrameBytes = rxFrame;
+          this.lastStreamBlock = maxBlock;
+          this.log(`流式通道就绪：单块上限 ${maxBlock}B，单帧 ${rxFrame}B（有效负载 ${chunkCap}B/帧），COMMIT=${commitNoRsp ? '无应答直发' : '有应答确认'}，初始帧间隔 ${streamPaceMs}ms`);
+
+          const streamBlocks = [];
+          for (let off = 0; off < image.max; off += maxBlock) {
+            const winEnd = Math.min(off + maxBlock, image.data.length);
+            let first = winEnd - off, last = 0;
+            for (let j = 0; j < winEnd - off; j++) {
+              if (image.data[off + j] !== 0xFF) { first = Math.min(first, j); last = j + 1; }
             }
-            written += count; this.progress('写入', written, writeTotal, address);
+            if (last > first) {
+              const s = first & ~1, e = Math.min(winEnd - off, (last + 1) & ~1);
+              streamBlocks.push({address: BASE + off + s, data: image.data.subarray(off + s, off + e)});
+            }
+          }
+          const streamTotal = streamBlocks.reduce((sum, b) => sum + b.data.length, 0) || 1;
+          let adaptivePace = Math.max(0, Number(streamPaceMs) || 0);
+          let streamActive = true;
+          try {
+            for (const blk of streamBlocks) {
+              const blkCrc = crc32(blk.data);
+              let ok = false;
+              for (let attempt = 1; attempt <= 4; attempt++) {
+                await this.checkpoint();
+                const sendBegin = nowMs();
+                for (let off = 0; off < blk.data.length; off += chunkCap) {
+                  const sub = blk.data.subarray(off, Math.min(off + chunkCap, blk.data.length));
+                  await this.transport.sendStreamFrame(blockId, off, sub);
+                  writeTiming.frames++;
+                  if (adaptivePace > 0) await new Promise(r => setTimeout(r, adaptivePace));
+                }
+                writeTiming.commandMs += nowMs() - sendBegin;
+                const commit = new Uint8Array(12);
+                commit[0] = blockId; commit[1] = 1;
+                put32(commit, 2, blk.address); put16(commit, 6, blk.data.length); put32(commit, 8, blkCrc);
+                const commitBegin = nowMs();
+                try {
+                  const reply = await this.transport.request(CMD.STREAM_COMMIT, commit, {noRsp: !!commitNoRsp});
+                  writeTiming.requestMs += nowMs() - commitBegin;
+                  if (reply.length !== 5) throw Error(`流式提交应答长度错误：${hex(blk.address)}`);
+                  const flashCrc = u32(reply, 0);
+                  if (flashCrc !== blkCrc) throw Error(`流式内联 Flash CRC32 不一致：${hex(blk.address)}，期望 ${hex(blkCrc)}，实际 ${hex(flashCrc)}`);
+                  blockId = reply[4];
+                  writeTiming.blocks++;
+                  ok = true;
+                  break;
+                } catch (error) {
+                  if (error instanceof ProtocolError && error.status === 9) {
+                    writeTiming.retries++;
+                    const errCode = (error.detail >>> 24) & 0xFF, gotOff = error.detail & 0xFFFF;
+                    adaptivePace = Math.min(10, adaptivePace + 2);
+                    this.log(`流式重传：${hex(blk.address)} 第 ${attempt}/4 次（原因 ${errCode}，已收 ${gotOff}/${blk.data.length}B，自适应间隔→${adaptivePace}ms）`);
+                    continue;
+                  }
+                  throw error;
+                }
+              }
+              if (!ok) throw Error(`流式块 ${hex(blk.address)} 连续 4 次重传失败，已安全中止（未破坏 Flash）`);
+              transmitted += blk.data.length;
+              written += blk.data.length;
+              this.progress('流式写入+校验', written, streamTotal, blk.address);
+            }
+          } finally {
+            if (streamActive && !this.transport.closed) {
+              try {
+                const endReply = await this.transport.request(CMD.STREAM_END);
+                if (endReply.length >= 8) {
+                  let extra = '';
+                  if (endReply.length >= 20) {
+                    const airMs = u32(endReply, 8), swdMs = u32(endReply, 12), ldrMs = u32(endReply, 16);
+                    extra = `；CH592 片上分解：空口收帧 ${(airMs / 1000).toFixed(3)}s，SPI0 写 SRAM ${(swdMs / 1000).toFixed(3)}s，STM32 烧录+CRC ${(ldrMs / 1000).toFixed(3)}s`;
+                  }
+                  this.log(`流式结束统计：设备确认 ${u32(endReply, 0)} 块，重传 ${u16(endReply, 4)} 次，丢帧 ${u16(endReply, 6)} 次${extra}`);
+                }
+              } catch (_) {}
+            }
+          }
+        } else {
+          for (const {page, pageOff, first, last} of writeRanges) {
+            for (let off = first; off < last; off += CHUNK) {
+              await this.checkpoint();
+              const count = Math.min(CHUNK, last - off), address = page + off;
+              const data = image.data.subarray(pageOff + off, pageOff + off + count);
+              if (data.some(b => b !== 0xFF)) {
+                const p = new Uint8Array(4 + count); put32(p, 0, address); p.set(data, 4);
+                await this.transport.request(CMD.WRITE, p);
+                const timing = this.transport.lastTransfer?.timing;
+                if (timing) {
+                  writeTiming.blocks++;
+                  for (const key of ['commands','requests','commandMs','requestMs','tailMs']) writeTiming[key] += timing[key];
+                }
+                transmitted += count;
+              }
+              written += count; this.progress('写入', written, writeTotal, address);
+            }
           }
         }
         const afterWrite = nowMs();
-        if (writeTiming.blocks) {
+        if (stream && writeTiming.blocks) {
+          const seconds = ms => (ms / 1000).toFixed(3);
+          this.log(`流式计时：${writeTiming.blocks} 块 (${writeTiming.frames} 帧，重传 ${writeTiming.retries} 次)，${transmitted}B，空口送帧 ${seconds(writeTiming.commandMs)}s，提交+烧录+内联CRC ${seconds(writeTiming.requestMs)}s`);
+        } else if (writeTiming.blocks) {
           const t = writeTiming, seconds = ms => (ms / 1000).toFixed(3);
           this.log(`WRITE 浏览器计时：${t.blocks} 块，${transmitted}B，无应答写 ${t.commands} 片 / ${seconds(t.commandMs)}s，写确认 ${t.requests} 片 / ${seconds(t.requestMs)}s，末片提交完成后等通知 ${seconds(t.tailMs)}s，写阶段其他 ${seconds(afterWrite - afterErase - t.commandMs - t.requestMs - t.tailMs)}s`);
         }
         const verifiedBytes = plan.verifyBlocks.length * VERIFY_CHUNK;
-        const readback = pageCrc ? null : new Uint8Array(image.data.length).fill(0xFF);
-        let done = 0;
-        this.log(pageCrc ? `写入完成，开始由 ${target.familyName} 计算全部 ${plan.verifyBlocks.length} 个 1KiB 块的 CRC32`
-                         : `写入完成，开始独立读回全部 ${plan.verifyBlocks.length} 个 1KiB 块`);
-        for (const block of plan.verifyBlocks) {
-          if (pageCrc) {
-            await this.verifyPageCrc(image, block);
-            done += VERIFY_CHUNK; this.progress('块 CRC32 校验', done, verifiedBytes, block);
-          } else {
-            await this.readVerifiedPage(image, block, readback, (count, address) => {
-              done += count; this.progress('读回校验', done, verifiedBytes, address);
-            });
+        const inlineVerified = stream && verify === 'auto' && !extraPageCrc;
+        const readback = (inlineVerified || pageCrc) ? null : new Uint8Array(image.data.length).fill(0xFF);
+        if (!inlineVerified) {
+          let done = 0;
+          this.log(pageCrc ? `写入完成，开始由 ${target.familyName} 计算全部 ${plan.verifyBlocks.length} 个 1KiB 块的 CRC32`
+                           : `写入完成，开始独立读回全部 ${plan.verifyBlocks.length} 个 1KiB 块`);
+          for (const block of plan.verifyBlocks) {
+            if (pageCrc) {
+              await this.verifyPageCrc(image, block);
+              done += VERIFY_CHUNK; this.progress('块 CRC32 校验', done, verifiedBytes, block);
+            } else {
+              await this.readVerifiedPage(image, block, readback, (count, address) => {
+                done += count; this.progress('读回校验', done, verifiedBytes, address);
+              });
+            }
           }
         }
         await this.checkpoint();
         this.readback = readback;
         const finished = nowMs();
+        const verifyMode = inlineVerified ? 'inline-crc32' : (pageCrc ? 'crc32' : 'full');
         this.metrics = {eraseMs: afterErase - started, writeMs: afterWrite - afterErase,
           verifyMs: finished - afterWrite, totalMs: finished - started, fileBytes: image.count,
-          transmittedBytes: transmitted, verifiedBytes, verifyMode: pageCrc ? 'crc32' : 'full',
-          verifyPayloadBytes: pageCrc ? plan.verifyBlocks.length * 4 : verifiedBytes, fastData: !!this.transport.fastData};
+          transmittedBytes: transmitted, verifiedBytes, verifyMode, stream,
+          retries: writeTiming.retries,
+          verifyPayloadBytes: inlineVerified ? writeTiming.blocks * 4 : (pageCrc ? plan.verifyBlocks.length * 4 : verifiedBytes),
+          fastData: stream || !!this.transport.fastData};
         this.progress('校验通过', 1, 1, BASE + image.max - 1);
-        this.log(pageCrc
-          ? `块 CRC32 校验通过：${plan.verifyBlocks.length} 块，${verifiedBytes} 字节；回传 ${this.metrics.verifyPayloadBytes}B CRC 数据；目标保持停机，可点击复位运行`
-          : `完整读回校验通过：${image.count} 个文件字节，${verifiedBytes} 校验字节；目标保持停机，可点击复位运行`);
+        this.log(inlineVerified
+          ? `流式内联 Flash CRC32 校验通过：${writeTiming.blocks} 块，${transmitted} 字节已逐块硬件回读验真；目标保持停机，可点击复位运行`
+          : pageCrc
+            ? `块 CRC32 校验通过：${plan.verifyBlocks.length} 块，${verifiedBytes} 字节；回传 ${this.metrics.verifyPayloadBytes}B CRC 数据；目标保持停机，可点击复位运行`
+            : `完整读回校验通过：${image.count} 个文件字节，${verifiedBytes} 校验字节；目标保持停机，可点击复位运行`);
         const m = this.metrics, rate = (n, ms) => (n * 1000 / Math.max(ms, 0.001)).toFixed(1);
-        const verification = pageCrc ? '块 CRC32 校验' : '读回';
-        this.log(`阶段耗时：擦除 ${(m.eraseMs / 1000).toFixed(3)}s，写入 ${(m.writeMs / 1000).toFixed(3)}s，${verification} ${(m.verifyMs / 1000).toFixed(3)}s，总计 ${(m.totalMs / 1000).toFixed(3)}s`);
-        this.log(`有效速度：写入 ${rate(transmitted, m.writeMs)}B/s，${verification} ${rate(verifiedBytes, m.verifyMs)}B/s，全流程按文件 ${rate(image.count, m.totalMs)}B/s；数据分片 ${this.writeModeDescription()}`);
+        const kbRate = (n, ms) => (n * 1000 / 1024 / Math.max(ms, 0.001)).toFixed(2);
+        const verification = inlineVerified ? '内联校验' : (pageCrc ? '块 CRC32 校验' : '读回');
+        this.log(`阶段耗时：擦除 ${(m.eraseMs / 1000).toFixed(3)}s，${inlineVerified ? '流式写入+内联校验' : '写入'} ${(m.writeMs / 1000).toFixed(3)}s，${inlineVerified ? '额外复核 0.000s' : `${verification} ${(m.verifyMs / 1000).toFixed(3)}s`}，总计 ${(m.totalMs / 1000).toFixed(3)}s`);
+        this.log(`有效速度：写入 ${rate(transmitted, m.writeMs)}B/s (${kbRate(transmitted, m.writeMs)} KiB/s)，全流程按文件 ${rate(image.count, m.totalMs)}B/s (${kbRate(image.count, m.totalMs)} KiB/s)；模式：${this.writeModeDescription(stream)}`);
         return readback;
       } catch (error) {
         this.log(`失败：${error.message}`);
@@ -644,5 +849,5 @@
     async run() { if (this.busy || !this.attached) throw Error('请先完成目标连接且等待当前操作结束'); await this.transport.request(CMD.RUN); this.attached = false; this.target = null; this.log('已发出 Cortex-M SYSRESETREQ 软件复位；NRST 未接，不使用硬件复位'); }
     async release() { if (this.busy) throw Error('请先等待当前操作停止'); await this.transport.request(CMD.RELEASE); this.attached = false; this.target = null; this.log('已释放 SWD 会话，目标保持停机'); }
   }
-  return {UUID, CMD, FAMILY, ERASE_MODEL, CAP_PAGE_CRC, CAP_MULTI_TARGET, CAP_LOADER_ERASE, BASE, SRAM_BASE, MAX_FLASH, VERIFY_CHUNK, SIZE, PAGE, CHUNK, hex, u16, u32, put16, put32, crc32, pack, unpack, fragments, ProtocolError, Transport, validateVectors, detectTargetMismatch, planImageForTarget, parseBin, parseHex, decodeInfo, decodeAttach, decodeDiag, formatDiag, decodeLinkStatus, formatLinkStatus, addressPayload, Programmer};
+  return {UUID, CMD, FAMILY, ERASE_MODEL, CAP_PAGE_CRC, CAP_MULTI_TARGET, CAP_LOADER_ERASE, CAP_STREAM_WRITE, BASE, SRAM_BASE, MAX_FLASH, VERIFY_CHUNK, STREAM_BLOCK, SIZE, PAGE, CHUNK, hex, u16, u32, put16, put32, crc32, pack, unpack, fragments, ProtocolError, Transport, validateVectors, detectTargetMismatch, planImageForTarget, parseBin, parseHex, decodeInfo, decodeAttach, decodeDiag, formatDiag, decodeLinkStatus, formatLinkStatus, decodeLinkExt, formatLinkExt, addressPayload, Programmer};
 });

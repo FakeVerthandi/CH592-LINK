@@ -10,7 +10,7 @@ import socket
 import webbrowser
 
 ROOT = Path(__file__).resolve().parent
-WEB_BUILD = 'CH592-LINK-0.5.0'
+WEB_BUILD = 'CH592-LINK-0.6.3'
 
 
 class LoopbackServer(ThreadingHTTPServer):

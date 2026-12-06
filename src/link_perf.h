@@ -2,7 +2,6 @@
 #define CH592_LINK_PERF_H
 
 #include <stdint.h>
-#include "link_config.h"
 
 /* Counter-only instrumentation. No timer, GPIO, clock or interrupt writes. */
 typedef struct {
@@ -22,14 +21,11 @@ typedef struct {
     uint32_t dp_power_req_polls;
 } link_perf_counters_t;
 
-#if LINK_USB_USE_CHERRYUSB
-
 extern link_perf_counters_t link_perf_counters;
 
 #define LINK_PERF_INC(field) (++link_perf_counters.field)
 
-/* Called after SYS_RecoverIrq, once per completed physical SWD attempt.
- * Synthetic AP/ROM reads never pass through these four wire-level hooks. */
+/* Called once per completed physical SWD attempt. */
 static inline void link_perf_note_swd(uint8_t ap_ndp, uint8_t rnw,
                                       uint8_t ack, uint8_t protocol_error)
 {
@@ -54,10 +50,4 @@ static inline void link_perf_note_swd(uint8_t ap_ndp, uint8_t rnw,
     }
 }
 
-#else
-
-#define LINK_PERF_INC(field) ((void)0)
-#define link_perf_note_swd(ap_ndp, rnw, ack, protocol_error) ((void)0)
-
-#endif
 #endif

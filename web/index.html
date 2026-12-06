@@ -14,7 +14,7 @@
       <div class="brandline">
         <span class="brand-mark" aria-hidden="true"><span class="seal-char">链</span></span>
         <div class="brand-copy">
-          <p class="eyebrow">CH592 LINK / WEB 0.5.0</p>
+          <p class="eyebrow">CH592 LINK / WEB 0.6.3</p>
           <h1>无线烧录与 Flash 校验</h1>
           <p class="subtitle">STM32 F1 / F3 / F4 · 电脑端 <span class="nowrap">Chrome / Edge</span></p>
         </div>
@@ -41,7 +41,7 @@
         </span>
       </div>
       <h2>CH592-LINK</h2>
-      <p class="card-intro">PA13 → SWCLK，PA15 → SWDIO，GND 共地（建议 5cm 左右短线；若编译切回软 GPIO 则为 PA5/PA4）。STM32 目标需供电，CH592 可独立供电或由目标板取电后通过蓝牙连接电脑。</p>
+      <p class="card-intro">PA13 → SWCLK，PA15 → SWDIO，GND 共地（建议 10cm 以内短线；若编译切回软 GPIO 则为 PA5/PA4）。STM32 目标需供电，CH592 可独立供电或由目标板取电后通过蓝牙连接电脑。</p>
 
       <div class="readout">
         <div class="readout-head">
@@ -74,6 +74,7 @@
             <button id="retry-attach" disabled>重试识别目标</button>
             <button id="diagnose" disabled>读取 SWD 诊断</button>
             <button id="link-status" disabled>读取蓝牙状态</button>
+            <button id="link-ext" disabled>读取链路参数 (CI/PHY)</button>
           </div>
         </div>
       </div>
@@ -115,37 +116,84 @@
 
       <p class="hint">按目标芯片模型擦除受影响区域（F1/F3 按 1KiB/2KiB 页；F4 按 16K/64K/128K 整扇区）。未写入空洞与补齐字节设为 FF。</p>
 
-      <label>写入模式
-        <select id="write-mode">
-          <option value="safe">20B 保守发送</option>
-          <option value="4">20B 混合 · 每 4 片确认</option>
-          <option value="8">20B 混合 · 每 8 片确认</option>
-          <option value="16">20B 混合 · 每 16 片确认</option>
-          <option id="two-writes" value="two" disabled>139B 有应答写 · 满块两次确认</option>
-        </select>
-      </label>
-      <label>目标 SWCLK 请求
-        <select id="swd-clock">
-          <option value="0">250 kHz（基线）</option>
-          <option value="2">2 MHz（无线推荐）</option>
-          <option value="5">5 MHz（高速）</option>
-        </select>
-      </label>
-
       <label class="switch-row">
-        <input id="strict-verify" type="checkbox">
+        <input id="debug-mode" type="checkbox">
         <span class="switch-copy">
-          <span class="switch-title">完整逐字节读回</span>
-          <span class="switch-desc">勾选后可导出读回 BIN。默认优先使用目标端 1KiB 块 CRC32 校验，速度更快。</span>
+          <span class="switch-title">调试与回退选项</span>
+          <span class="switch-desc">默认自动启用极速流式（按目标 SRAM 最高 12KiB）+ 5MHz SWD + 块内联 CRC32。勾选可手动切换旧协议回退、限速或逐字节读回。</span>
         </span>
       </label>
 
-      <div class="actions firmware-actions">
-        <button id="transfer-test" disabled>测试传输（不擦写）</button>
+      <div id="debug-panel" class="debug-panel" hidden>
+        <label>写入模式（含兼容回退）
+          <select id="write-mode">
+            <option id="stream-write" value="stream">极速流式（自动，MTU512/12KiB + 内联校验）</option>
+            <option id="two-writes" value="two" disabled>回退 · 139B 有应答写（256B 两次确认）</option>
+            <option value="16">回退 · 20B 混合（每 16 片确认）</option>
+            <option value="8">回退 · 20B 混合（每 8 片确认）</option>
+            <option value="4">回退 · 20B 混合（每 4 片确认）</option>
+            <option value="safe">回退 · 20B 保守发送（最兼容）</option>
+          </select>
+        </label>
+        <label>流式块大小（按目标 SRAM 自动上限）
+          <select id="stream-block">
+            <option value="0" selected>自动最大（F1/F4 12KiB · 16K SRAM 8KiB）</option>
+            <option value="12288">12 KiB（极限）</option>
+            <option value="8192">8 KiB</option>
+            <option value="4096">4 KiB</option>
+            <option value="2048">2 KiB（保守）</option>
+          </select>
+        </label>
+        <label>目标 SWCLK 请求
+          <select id="swd-clock">
+            <option value="10">10 MHz（F4 短线极限）</option>
+            <option value="5" selected>5 MHz（硬件 SPI0 推荐）</option>
+            <option value="2">2 MHz（稳健）</option>
+            <option value="0">250 kHz（基线）</option>
+          </select>
+        </label>
+        <label>流式帧间隔限速（排查弱适配器丢包）
+          <select id="stream-pace">
+            <option value="0" selected>0 ms（全速）</option>
+            <option value="2">2 ms（温和）</option>
+            <option value="5">5 ms（保守）</option>
+          </select>
+        </label>
+        <label>BLE 连接间隔请求（A/B 测速用）
+          <select id="ble-ci">
+            <option value="6" selected>7.5 ms（默认低延迟）</option>
+            <option value="12">15.0 ms</option>
+            <option value="20">25.0 ms（WCH SpeedTest 档）</option>
+          </select>
+        </label>
+        <label class="switch-row">
+          <input id="commit-norsp" type="checkbox" checked>
+          <span class="switch-copy">
+            <span class="switch-title">COMMIT 无应答直发（推荐）</span>
+            <span class="switch-desc">消除 Windows GATT 读写切换阻塞，仍由设备 Notify 回传硬件 Flash CRC32 确认。</span>
+          </span>
+        </label>
+        <label class="switch-row">
+          <input id="extra-page-crc" type="checkbox">
+          <span class="switch-copy">
+            <span class="switch-title">流式后额外 1KiB 页 CRC32 复核</span>
+            <span class="switch-desc">流式写入已自带逐块硬件回读 CRC32；勾选可再额外跑一遍 1KiB 页校验用于对比调试。</span>
+          </span>
+        </label>
+        <label class="switch-row">
+          <input id="strict-verify" type="checkbox">
+          <span class="switch-copy">
+            <span class="switch-title">完整逐字节读回</span>
+            <span class="switch-desc">勾选后通过蓝牙逐字节读回 Flash 并允许导出读回 BIN。</span>
+          </span>
+        </label>
+        <div class="actions firmware-actions">
+          <button id="transfer-test" disabled>测试传输（不擦写）</button>
+        </div>
       </div>
 
       <div class="note">
-        <p class="hint">快传在点击烧录后自动检查，通过后才开始擦写；也可单独点击自检。自检不擦写 STM32。</p>
+        <p class="hint">连接 v0.6.x 固件自动启用极速流式（最高 12KiB）与 2M PHY / DLE 251B / 7.5ms 短间隔协商；连接旧固件时自动回退至兼容模式。所有块校验失败都会在写 Flash 前拦截重传。</p>
       </div>
     </section>
   </div>

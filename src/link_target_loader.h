@@ -17,6 +17,9 @@ void link_target_loader_write_begin(const link_target_active_t *target,
                                     uint32_t address,
                                     const uint8_t *data,
                                     uint16_t count);
+void link_target_loader_write_preloaded_begin(const link_target_active_t *target,
+                                              uint32_t address,
+                                              uint16_t count);
 void link_target_loader_verify_begin(const link_target_active_t *target,
                                      uint32_t address);
 link_target_status_t link_target_loader_poll(uint32_t *detail, uint32_t *crc);

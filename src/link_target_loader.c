@@ -36,7 +36,7 @@
 #define S_RESET_ST    (1u << 25)
 #define REG_WRITE     (1u << 16)
 
-#define WRITE_RUN_MS     200u
+#define WRITE_RUN_MS     600u
 #define F1_ERASE_RUN_MS  1000u
 #define F4_ERASE_RUN_MS  5000u
 #define REG_MS           100u
@@ -166,6 +166,17 @@ void link_target_loader_write_begin(const link_target_active_t *target,
     prepare_common(target, TARGET_OP_WRITE, cmd, address, data, count, WRITE_RUN_MS);
 }
 
+void link_target_loader_write_preloaded_begin(const link_target_active_t *target,
+                                              uint32_t address,
+                                              uint16_t count)
+{
+    uint32_t flags = (target->desc->family == LINK_FAMILY_STM32F3) ? TARGET_FLAG_F3_OBR : 0u;
+    uint32_t cmd = ((uint32_t)TARGET_OP_WRITE << TARGET_OP_SHIFT) |
+                   (flags << TARGET_FLAG_SHIFT) | (uint32_t)count;
+    uint32_t timeout = WRITE_RUN_MS + (uint32_t)count / 2u;
+    prepare_common(target, TARGET_OP_WRITE, cmd, address, 0, count, timeout);
+}
+
 void link_target_loader_verify_begin(const link_target_active_t *target,
                                      uint32_t address)
 {
@@ -179,7 +190,7 @@ static link_target_status_t after_admission(void)
 {
     loader.checked = 1;
     loader.offset = 0;
-    loader.phase = loader.loaded ? (loader.op == TARGET_OP_WRITE ? UPLOAD_DATA : SET_MB0)
+    loader.phase = loader.loaded ? ((loader.op == TARGET_OP_WRITE && loader.data) ? UPLOAD_DATA : SET_MB0)
                                  : UPLOAD_CODE;
     return LINK_SWD_PENDING;
 }
@@ -353,7 +364,7 @@ link_target_status_t link_target_loader_poll(uint32_t *detail, uint32_t *crc)
         return LINK_SWD_PENDING;
     case SET_VTOR:
         return write_next(VTOR, TARGET_LOADER_BASE,
-                          loader.op == TARGET_OP_WRITE ? UPLOAD_DATA : SET_MB0);
+                          (loader.op == TARGET_OP_WRITE && loader.data) ? UPLOAD_DATA : SET_MB0);
     case UPLOAD_DATA:
         status = target_arm_swd_ble_write_sram(TARGET_LOADER_DATA, loader.data, loader.count);
         if (status != LINK_TARGET_OK) return status;
@@ -416,11 +427,11 @@ link_target_status_t link_target_loader_poll(uint32_t *detail, uint32_t *crc)
                                 TARGET_RESULT_WRITE_TAG;
         status = target_arm_swd_ble_read32(TARGET_LOADER_MAILBOX, &v);
         if (status != LINK_TARGET_OK) return status;
-        completed = v & 0x1ffu;
-        code = (v >> 9) & 0x7fu;
+        completed = (v & TARGET_RESULT_HALFWORDS_MASK) << 1;
+        code = (v >> TARGET_RESULT_STATUS_SHIFT) & TARGET_RESULT_STATUS_MASK;
         if ((v & TARGET_RESULT_MASK) != expected_tag ||
             completed > loader.count ||
-            (completed & 1u) || code > TARGET_LOADER_PROTECTED)
+            code > TARGET_LOADER_PROTECTED)
             return LINK_LOADER_BAD_STATE;
         if (code) {
             *detail += completed;
@@ -436,7 +447,8 @@ link_target_status_t link_target_loader_poll(uint32_t *detail, uint32_t *crc)
         status = target_arm_swd_ble_read32(cr_addr, &v);
         if (status != LINK_TARGET_OK) return status;
         if (!(v & lock_bit)) return LINK_LOADER_FLASH_ERROR;
-        loader.phase = (loader.op == TARGET_OP_VERIFY) ? READ_CRC : CONFIRM_HALT;
+        loader.phase = (loader.op == TARGET_OP_VERIFY || loader.op == TARGET_OP_WRITE)
+                       ? READ_CRC : CONFIRM_HALT;
         return LINK_SWD_PENDING;
     }
     case READ_CRC:
@@ -451,7 +463,7 @@ link_target_status_t link_target_loader_poll(uint32_t *detail, uint32_t *crc)
         loader.may_run = 0;
         loader.loaded = 1;
         loader.loaded_family = loader.target->desc->family;
-        if (loader.op == TARGET_OP_VERIFY && crc) *crc = loader.crc;
+        if ((loader.op == TARGET_OP_VERIFY || loader.op == TARGET_OP_WRITE) && crc) *crc = loader.crc;
         return LINK_TARGET_OK;
     default:
         return LINK_LOADER_BAD_STATE;

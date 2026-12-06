@@ -7,7 +7,7 @@ import subprocess
 
 BASE = 0x20000000
 MAX_CODE = 0x600
-STACK = 0x20000C00
+STACK = 0x20000A00
 
 
 def _find_thumb_toolchain():

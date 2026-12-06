@@ -23,16 +23,25 @@
     $('disconnect').disabled=busy||!online;$('cancel-connect').disabled=!connecting;
     $('reset-connection').disabled=busy||online||controller.state!=='draining';
     $('link-status').disabled=busy||!online||!features.linkStatus;
+    $('link-ext').disabled=busy||!online||!features.linkExt;
     $('retry-attach').disabled=busy||!online||!programmer||programmer.attached;$('diagnose').disabled=busy||!online||!features.diagnostic;
-    const needsProbe=online&&(transport.fastData||twoWritesSelected())&&!transport.fastQualified;
+    const isStream=streamSelected();
+    const needsProbe=online&&!isStream&&(transport.fastData||twoWritesSelected())&&!transport.fastQualified;
     $('flash').disabled=busy||!online||!programmer?.attached||!image;
     $('flash').textContent=needsProbe?'检测快传、烧录并校验':'擦除、写入并校验';
     $('file').disabled=busy;$('stop').disabled=!busy||!programmer?.busy;
     $('write-mode').disabled=busy||(!canOpen&&!online);
+    $('stream-write').disabled=online&&!features.streamWrite;
     $('two-writes').disabled=!online||!features.twoWrites;
+    $('stream-block').disabled=busy||!isStream;
+    $('stream-pace').disabled=busy||!isStream;
+    $('ble-ci').disabled=busy||!online||!features.linkExt;
+    $('commit-norsp').disabled=busy||!isStream;
+    $('extra-page-crc').disabled=busy||!isStream||$('strict-verify').checked;
     $('strict-verify').disabled=busy;
     $('swd-clock').disabled=busy||!online||!features.writeProfile;
     $('transfer-test').disabled=busy||!online||!programmer?.attached;
+    $('debug-panel').hidden=!$('debug-mode').checked;
     $('run').disabled=busy||!online||!programmer?.attached;$('release').disabled=busy||!online||!programmer?.attached;
     $('save-readback').disabled=!programmer?.readback||!image;
     $('connection').textContent=online?'BLE 已连接':controller.state==='draining'?'等待系统释放蓝牙请求':'未连接';$('connection').classList.toggle('connected',online);
@@ -55,11 +64,15 @@
       return {mismatch: false, reasons: []};
     }
   }
+  function renderDeviceCard(target, extText = '') {
+    const devHex = '0x' + target.devId.toString(16).toUpperCase().padStart(3, '0');
+    const extLine = extText ? `\n链路：${extText}` : '';
+    $('device').textContent = `${device.name||'CH592 LINK'} · BLE ${probeInfo.version}\nDP ${B.hex(target.dpid)} / DBGMCU ${B.hex(target.deviceid)}\n${target.familyName} (DEV ${devHex}) · ${target.flashKB}KiB Flash / ${target.sramKB}KiB SRAM · ${target.eraseSummary} · 已停机${extLine}`;
+  }
   async function attachTarget(){
     const s=activeSession,p=programmer;controller.check(s);status('正在通过 SWD 识别 STM32 目标…');
     const target=await controller.stage(s,'通过 SWD 识别目标',()=>p.attach(),15000);controller.check(s);
-    const devHex='0x'+target.devId.toString(16).toUpperCase().padStart(3,'0');
-    $('device').textContent=`${device.name||'CH592 LINK'} · BLE ${probeInfo.version}\nDP ${B.hex(target.dpid)} / DBGMCU ${B.hex(target.deviceid)}\n${target.familyName} (DEV ${devHex}) · ${target.flashKB}KiB Flash / ${target.sramKB}KiB SRAM · ${target.eraseSummary} · 已停机`;
+    renderDeviceCard(target, p.lastLinkExt ? B.formatLinkExt(p.lastLinkExt) : '');
     if(image){
       try{
         const check=renderImageInfo();
@@ -85,15 +98,36 @@
       const info=B.decodeInfo(await controller.stage(s,'读取固件版本',()=>t.request(B.CMD.INFO)));controller.check(s);probeInfo=info;features=S.protocolFeatures(info);
       features.writeProfile=info.protocol===2||(info.protocol===1&&S.versionAtLeast(info.version,[0,3,16]));
       features.twoWrites=features.writeProfile&&(info.protocol===2||S.versionAtLeast(info.version,[0,3,17]))&&s.capabilities.writeAPI==='writeValueWithResponse';
-      if(twoWritesSelected()&&!features.twoWrites)$('write-mode').value='safe';
-      updateTransfer();
       $('device').textContent=`${device.name||'CH592 LINK'} · BLE ${info.version} · 协议 ${info.protocol}\n蓝牙已连接，正在识别 SWD 目标`;
       log(`设备 ${device.name||'CH592 LINK'}，固件 ${info.version}，协议 ${info.protocol}`);
       log(`连接能力：服务${s.capabilities.serviceDiscovery==='enumerate'?'枚举匹配':'兼容查询'}，${s.capabilities.writeAPI}，${s.capabilities.notifyMode}；${s.capabilities.pageLock?'已取得本浏览器页面互斥锁':'请保持仅一个工具页面连接设备'}`);
       programmer=new B.Programmer(t,{features,log:message=>{if(controller.isCurrent(s))log(message);},progress:(stageName,done,total,address)=>{if(!controller.isCurrent(s))return;
         $('stage').textContent=stageName;$('progress').value=total?done/total:0;$('percent').textContent=Math.round((total?done/total:0)*100)+'%';status(`${stageName} · ${done} / ${total} · ${B.hex(address)}`);}});
+      features.streamWrite=await controller.stage(s,'查询固件能力',()=>programmer.supportsStreamWrite());
+      controller.check(s);
+      if(features.streamWrite){
+        if(!$('debug-mode').checked)$('write-mode').value='stream';
+      }else if(streamSelected()){
+        $('write-mode').value=features.twoWrites?'two':'safe';
+      }else if(twoWritesSelected()&&!features.twoWrites){
+        $('write-mode').value='safe';
+      }
+      updateTransfer();
       if(features.linkStatus){try{await controller.stage(s,'读取蓝牙状态',()=>programmer.linkStatus());}catch(error){if(error instanceof B.ProtocolError&&error.status===1){features.linkStatus=false;log('固件未提供蓝牙状态扩展，继续基本连接。');}else throw error;}}
+      const extRes=await controller.stage(s,'读取链路扩展参数',()=>programmer.linkExt());
+      features.linkExt=!!extRes;
       await attachTarget();
+      if(features.linkExt&&controller.isCurrent(s)){
+        setTimeout(()=>{
+          if(!busy&&connected()&&controller.isCurrent(s)&&programmer?.attached){
+            programmer.linkExt().then(r=>{
+              if(r&&controller.isCurrent(s)&&programmer?.target){
+                renderDeviceCard(programmer.target, r.text);
+              }
+            }).catch(()=>{});
+          }
+        },900);
+      }
     }catch(error){if(!(error instanceof B.ProtocolError)||transport?.closed)controller.close(s||controller.current,S.classify(error));throw error;}
     finally{connecting=false;sync();}
   }
@@ -130,24 +164,37 @@
   $('retry-attach').addEventListener('click',()=>action(attachTarget));
   $('diagnose').addEventListener('click',()=>action(async()=>status(await programmer.diagnose())));
   $('link-status').addEventListener('click',()=>action(async()=>status(await programmer.linkStatus())));
+  $('link-ext').addEventListener('click',()=>action(async()=>{const r=await programmer.linkExt();status(r?r.text:'当前固件不支持链路扩展查询');}));
+  $('ble-ci').addEventListener('change',()=>action(async()=>{
+    const ci=Number($('ble-ci').value)||6;
+    await programmer.linkExt(ci,ci);
+    await new Promise(r=>setTimeout(r,400));
+    const r=await programmer.linkExt();
+    if(r)status(r.text);
+  }));
+  $('debug-mode').addEventListener('change',()=>sync());
+  $('strict-verify').addEventListener('change',()=>sync());
+  function streamSelected(){return $('write-mode').value==='stream';}
   function twoWritesSelected(){return $('write-mode').value==='two';}
   function updateTransfer(){
     try{
-      const interval=Number($('write-mode').value);
+      const mode=$('write-mode').value;
+      const interval=Number(mode);
       const mixed=[4,8,16].includes(interval);
       transport?.setFastData(mixed,mixed?interval:16);
       if(mixed&&transport&&!transport.supportsFastData)$('write-mode').value='safe';
-      log(`写入模式：${twoWritesSelected()?'满块两次确认（需要 MTU ≥142）':mixed&&(!transport||transport.fastData)?`20B 混合，每${interval}片确认`:'20B 保守发送'}`);
+      log(`写入模式：${streamSelected()?'极速流式（自动最高 12KiB，无应答写 + 内联 CRC32）':twoWritesSelected()?'回退 · 139B 满块两次确认（需要 MTU ≥142）':mixed&&(!transport||transport.fastData)?`回退 · 20B 混合，每${interval}片确认`:'回退 · 20B 保守发送'}`);
     }catch(error){reportError(error);}sync();
   }
   $('write-mode').addEventListener('change',updateTransfer);
   async function applyWriteProfile(p,s){
     if(features.writeProfile){
-      await p.configureWriteProfile(Number($('swd-clock').value)||0,twoWritesSelected());
+      const mode=streamSelected()?'stream':(twoWritesSelected()?'two':'safe');
+      await p.configureWriteProfile(Number($('swd-clock').value)||0,mode,{largeNotify:mode==='stream'});
       controller.check(s);
     }
   }
-  $('transfer-test').addEventListener('click',()=>action(async()=>{const p=programmer;await applyWriteProfile(p,activeSession);await p.testTransfer();status('传输自检通过；STM32 未擦写。');}));
+  $('transfer-test').addEventListener('click',()=>action(async()=>{const p=programmer;await applyWriteProfile(p,activeSession);await p.testTransfer({stream:streamSelected()});status('传输自检通过；STM32 未擦写。');}));
   $('file').addEventListener('change', async event => {
     const generation=++fileGeneration,file=event.target.files[0];image=null;if(programmer)programmer.readback=null;sync();
     if (!file) { $('image').textContent = '尚未选择文件'; sync(); return; }
@@ -182,9 +229,21 @@
       log('已手动确认忽略不匹配警告，继续烧录');
     }
     await applyWriteProfile(p,s);
-    if((transport.fastData||twoWritesSelected())&&!transport.fastQualified){status('正在检查传输；通过后自动开始擦写…');$('stage').textContent='检查传输';await p.testTransfer();controller.check(s);}
-    const task = p.flash(selectedImage, {verify:$('strict-verify').checked?'full':'auto'}); sync(); await task;
-    const mode = p.metrics.verifyMode === 'crc32' ? '页 CRC32 校验' : '完整读回校验';
+    const isStream=streamSelected()&&features.streamWrite;
+    if(!isStream&&(transport.fastData||twoWritesSelected())&&!transport.fastQualified){status('正在检查传输；通过后自动开始擦写…');$('stage').textContent='检查传输';await p.testTransfer();controller.check(s);}
+    const task = p.flash(selectedImage, {
+      verify: $('strict-verify').checked ? 'full' : 'auto',
+      stream: isStream,
+      streamBlockBytes: Number($('stream-block').value) || 0,
+      commitNoRsp: $('commit-norsp').checked,
+      streamPaceMs: Number($('stream-pace').value) || 0,
+      extraPageCrc: $('extra-page-crc').checked
+    }); sync(); await task;
+    if(features.linkExt&&controller.isCurrent(s)){
+      try{ await p.linkExt(); }catch(_){}
+    }
+    const mode = p.metrics.verifyMode === 'inline-crc32' ? '流式内联 Flash CRC32 校验'
+      : p.metrics.verifyMode === 'crc32' ? '页 CRC32 校验' : '完整读回校验';
     status(`${mode}通过。目标保持停机，可点击“软件复位运行”。`);
   }));
   $('stop').addEventListener('click', () => { programmer?.requestStop(); $('stop').disabled = true; status('已请求停止，等待当前命令完成后停止后续擦写…'); log('用户请求停止后续擦写'); });
@@ -210,7 +269,7 @@
       $('environment').textContent = available === false ? '浏览器未发现可用蓝牙适配器。请检查蓝牙和浏览器权限后再选择设备。' : 'Web Bluetooth 可用。请保持蓝牙开启，选择运行 CH592 LINK 协议固件的设备。';
       $('environment').classList.toggle('error', available === false);
     } catch (error) { $('environment').textContent = '蓝牙能力检查失败：' + error.message; $('environment').classList.add('error'); }
-    log('页面就绪（WEB 0.5.0 / 协议 v2）。默认保守发送；支持时使用目标端 1KiB 块 CRC32；完整读回可手动选择；擦写不自动重试。'); sync();
+    log('页面就绪（WEB 0.6.3 / 协议 v2）。连接 v0.6.x 固件自动启用 MTU 512 / 2M PHY / DLE 251B / 12KiB 极速流式 + 内联 CRC32；调试与回退选项可随时展开。'); sync();
   }
   window.addEventListener?.('pagehide', () => controller.dispose());
   sync(); checkEnvironment();

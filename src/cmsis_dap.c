@@ -1,15 +1,14 @@
 #include <string.h>
 
 #include "CH59x_common.h"
+#include "HAL.h"
 
 #include "cmsis_dap.h"
-#include "target_arm_swd.h"
-#include "link_config.h"
-#if LINK_BLE_ENABLE
-#include "link_session.h"
 #include "link_ble.h"
-#include "HAL.h"
-#endif
+#include "link_codec.h"
+#include "link_config.h"
+#include "link_session.h"
+#include "target_arm_swd.h"
 
 #define ID_DAP_INFO                0x00
 #define ID_DAP_HOST_STATUS         0x01
@@ -60,19 +59,6 @@ static uint32_t dap_match_mask;
 static uint8_t dap_connected;
 static cmsis_dap_debug_diag_t dap_debug_diag;
 
-static uint16_t dap_get_u16(const uint8_t *data)
-{
-    return (uint16_t)data[0] | ((uint16_t)data[1] << 8);
-}
-
-static uint32_t dap_get_u32(const uint8_t *data)
-{
-    return ((uint32_t)data[0]) |
-           ((uint32_t)data[1] << 8) |
-           ((uint32_t)data[2] << 16) |
-           ((uint32_t)data[3] << 24);
-}
-
 static void dap_delay_us(uint16_t delay_us)
 {
     while (delay_us > 1000u) {
@@ -82,20 +68,6 @@ static void dap_delay_us(uint16_t delay_us)
     if (delay_us > 0u) {
         DelayUs(delay_us);
     }
-}
-
-static void dap_put_u16(uint8_t *data, uint16_t value)
-{
-    data[0] = (uint8_t)(value & 0xFFu);
-    data[1] = (uint8_t)(value >> 8);
-}
-
-static void dap_put_u32(uint8_t *data, uint32_t value)
-{
-    data[0] = (uint8_t)(value & 0xFFu);
-    data[1] = (uint8_t)((value >> 8) & 0xFFu);
-    data[2] = (uint8_t)((value >> 16) & 0xFFu);
-    data[3] = (uint8_t)((value >> 24) & 0xFFu);
 }
 
 static uint8_t dap_status_from_target(link_target_status_t status)
@@ -156,19 +128,6 @@ static link_target_status_t dap_read_rdbuff_with_retry(uint32_t *read_data)
     return status;
 }
 
-static link_target_status_t dap_check_write_with_retry(void)
-{
-    uint32_t ignored = 0;
-
-    return dap_read_rdbuff_with_retry(&ignored);
-}
-
-static uint8_t dap_write_needs_rdbuff_check(uint8_t transfer_request)
-{
-    (void)transfer_request;
-    return 0;
-}
-
 static uint8_t dap_info_string(uint8_t id, uint8_t *response, uint16_t response_size)
 {
     const char *text = "";
@@ -188,23 +147,7 @@ static uint8_t dap_info_string(uint8_t id, uint8_t *response, uint16_t response_
         text = "2.1.0";
         break;
     case DAP_INFO_PRODUCT_FW_VER:
-#if LINK_USB_PROFILE_TIMING
-        text = "0.2.7-prof";
-#else
-#if LINK_BLE_ENABLE
-#if LINK_BLE_SRAM_WRITE
-#if CONFIG_SWD_HW_SPI
-        text = "0.5.0-spi";
-#else
-        text = "0.5.0-gpio";
-#endif
-#else
-        text = "0.3.10-ble";
-#endif
-#else
-        text = "0.2.7-clock";
-#endif
-#endif
+        text = LINK_DAP_FW_VER_STR;
         break;
     default:
         response[1] = 0;
@@ -246,15 +189,11 @@ static uint8_t dap_cmd_info(const uint8_t *request, uint16_t request_len,
         return 3;
     case DAP_INFO_PACKET_COUNT:
         response[1] = 1;
-#if LINK_USB_USE_CHERRYUSB && LINK_BLE_ENABLE
         response[2] = 4;
-#else
-        response[2] = 1;
-#endif
         return 3;
     case DAP_INFO_PACKET_SIZE:
         response[1] = 2;
-        dap_put_u16(&response[2], CMSIS_DAP_PACKET_SIZE);
+        link_put_u16(&response[2], CMSIS_DAP_PACKET_SIZE);
         return 4;
     default:
         response[1] = 0;
@@ -266,8 +205,8 @@ static uint8_t dap_cmd_transfer_configure(const uint8_t *request, uint16_t reque
                                           uint8_t *response)
 {
     if (request_len >= 6u) {
-        dap_wait_retry = dap_get_u16(&request[2]);
-        dap_match_retry = dap_get_u16(&request[4]);
+        dap_wait_retry = link_get_u16(&request[2]);
+        dap_match_retry = link_get_u16(&request[4]);
     }
     response[0] = ID_DAP_TRANSFER_CONFIGURE;
     response[1] = DAP_OK;
@@ -283,7 +222,6 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
     uint16_t resp_pos = 3;
     uint8_t transfer_response = DAP_TRANSFER_OK;
     uint8_t post_read = 0;
-    uint8_t check_write = 0;
 
     response[0] = ID_DAP_TRANSFER;
     response[1] = 0;
@@ -312,7 +250,7 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
                 transfer_response = DAP_TRANSFER_ERROR;
                 break;
             }
-            dap_match_mask = dap_get_u32(&request[req_pos]);
+            dap_match_mask = link_get_u32(&request[req_pos]);
             req_pos += 4u;
             response[1]++;
             continue;
@@ -323,7 +261,7 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
                 transfer_response = DAP_TRANSFER_ERROR;
                 break;
             }
-            write_data = dap_get_u32(&request[req_pos]);
+            write_data = link_get_u32(&request[req_pos]);
             req_pos += 4u;
         } else if (resp_pos + 4u > response_size) {
             transfer_response = DAP_TRANSFER_ERROR;
@@ -348,12 +286,11 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
                 transfer_response = DAP_TRANSFER_ERROR;
                 break;
             }
-            dap_put_u32(&response[resp_pos], read_data);
+            link_put_u32(&response[resp_pos], read_data);
             resp_pos += 4u;
         }
 
         if (transfer_request & DAP_TRANSFER_RNW) {
-            check_write = 0;
             if (transfer_request & DAP_TRANSFER_MATCH_VALUE) {
                 uint32_t match_retry = 0;
                 uint32_t match_value;
@@ -370,7 +307,7 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
                     transfer_response = DAP_TRANSFER_ERROR;
                     break;
                 }
-                match_value = dap_get_u32(&request[req_pos]);
+                match_value = link_get_u32(&request[req_pos]);
                 if (transfer_request & DAP_TRANSFER_APNDP) {
                     status = dap_post_ap_read_with_retry(transfer_request, 0);
                     transfer_response = dap_status_from_target(status);
@@ -391,8 +328,7 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
                 }
                 dap_debug_diag.valid = 0;
                 /* The first sample is already available: permit at most the
-                 * configured number of additional samples.  Use a wide counter
-                 * so the maximum 16-bit retry setting cannot wrap. */
+                 * configured number of additional samples. */
                 while (((read_data & dap_match_mask) != (match_value & dap_match_mask)) &&
                        (match_retry < dap_match_retry)) {
                     match_retry++;
@@ -416,32 +352,29 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
                 dap_debug_diag.match_value = match_value;
                 dap_debug_diag.match_mask = dap_match_mask;
                 if ((read_data & dap_match_mask) != (match_value & dap_match_mask)) {
-                    /* Mismatch is a flag in addition to the underlying ACK. */
                     transfer_response |= DAP_TRANSFER_MISMATCH;
                 }
                 if (transfer_response != DAP_TRANSFER_OK) {
                     break;
                 }
                 req_pos += 4u;
-            } else {
-                if (transfer_request & DAP_TRANSFER_APNDP) {
-                    if (!post_read) {
-                        status = dap_post_ap_read_with_retry(transfer_request, 0);
-                        transfer_response = dap_status_from_target(status);
-                        if (transfer_response != DAP_TRANSFER_OK) {
-                            break;
-                        }
-                        post_read = 1;
-                    }
-                } else {
-                    status = dap_run_transfer_with_retry(transfer_request, 0, &read_data);
+            } else if (transfer_request & DAP_TRANSFER_APNDP) {
+                if (!post_read) {
+                    status = dap_post_ap_read_with_retry(transfer_request, 0);
                     transfer_response = dap_status_from_target(status);
                     if (transfer_response != DAP_TRANSFER_OK) {
                         break;
                     }
-                    dap_put_u32(&response[resp_pos], read_data);
-                    resp_pos += 4u;
+                    post_read = 1;
                 }
+            } else {
+                status = dap_run_transfer_with_retry(transfer_request, 0, &read_data);
+                transfer_response = dap_status_from_target(status);
+                if (transfer_response != DAP_TRANSFER_OK) {
+                    break;
+                }
+                link_put_u32(&response[resp_pos], read_data);
+                resp_pos += 4u;
             }
         } else {
             status = dap_run_transfer_with_retry(transfer_request, write_data, &read_data);
@@ -449,7 +382,6 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
             if (transfer_response != DAP_TRANSFER_OK) {
                 break;
             }
-            check_write = dap_write_needs_rdbuff_check(transfer_request);
         }
 
         response[1]++;
@@ -464,14 +396,10 @@ static uint8_t dap_cmd_transfer(const uint8_t *request, uint16_t request_len,
             if (resp_pos + 4u > response_size) {
                 transfer_response = DAP_TRANSFER_ERROR;
             } else {
-                dap_put_u32(&response[resp_pos], read_data);
+                link_put_u32(&response[resp_pos], read_data);
                 resp_pos += 4u;
             }
         }
-    } else if (transfer_response == DAP_TRANSFER_OK && check_write) {
-        link_target_status_t status = dap_check_write_with_retry();
-
-        transfer_response = dap_status_from_target(status);
     }
 
     response[2] = transfer_response;
@@ -487,10 +415,9 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
     uint16_t resp_pos = 4;
     uint8_t transfer_request;
     uint8_t transfer_response = DAP_TRANSFER_OK;
-    uint8_t check_write = 0;
 
     response[0] = ID_DAP_TRANSFER_BLOCK;
-    dap_put_u16(&response[1], 0);
+    link_put_u16(&response[1], 0);
     response[3] = DAP_TRANSFER_OK;
 
     if ((request_len < 5u) || !dap_connected) {
@@ -498,9 +425,9 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
         return 4;
     }
 
-    transfer_count = dap_get_u16(&request[2]);
+    transfer_count = link_get_u16(&request[2]);
     transfer_request = request[4];
-#if LINK_USB_USE_CHERRYUSB
+
     if ((transfer_request == 0x0Fu) && (transfer_count >= 2u) &&
         (4u + (uint32_t)transfer_count * 4u <= response_size)) {
         uint16_t done = 0;
@@ -508,7 +435,7 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
             transfer_request, &response[4], transfer_count, dap_wait_retry, &done);
 
         if (status != LINK_TARGET_NOT_IMPLEMENTED) {
-            dap_put_u16(&response[1], done);
+            link_put_u16(&response[1], done);
             response[3] = dap_status_from_target(status);
             return (uint8_t)(4u + done * 4u);
         }
@@ -520,12 +447,12 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
             transfer_request, &request[5], transfer_count, dap_wait_retry, &done);
 
         if (status != LINK_TARGET_NOT_IMPLEMENTED) {
-            dap_put_u16(&response[1], done);
+            link_put_u16(&response[1], done);
             response[3] = dap_status_from_target(status);
             return 4;
         }
     }
-#endif
+
     for (transfer_index = 0; transfer_index < transfer_count; transfer_index++) {
         uint32_t write_data = 0;
         uint32_t read_data = 0;
@@ -541,7 +468,7 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
                 transfer_response = DAP_TRANSFER_ERROR;
                 break;
             }
-            write_data = dap_get_u32(&request[req_pos]);
+            write_data = link_get_u32(&request[req_pos]);
             req_pos += 4u;
         }
 
@@ -558,8 +485,6 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
             if (transfer_index == (uint16_t)(transfer_count - 1u)) {
                 status = dap_read_rdbuff_with_retry(&read_data);
             } else {
-                /* TransferBlock AP read block: return previous posted data while
-                 * posting the next AP read; final data is drained from DP RDBUFF. */
                 status = dap_post_ap_read_with_retry(transfer_request, &read_data);
             }
         } else {
@@ -572,20 +497,12 @@ static uint8_t dap_cmd_transfer_block(const uint8_t *request, uint16_t request_l
         }
 
         if (transfer_request & DAP_TRANSFER_RNW) {
-            dap_put_u32(&response[resp_pos], read_data);
+            link_put_u32(&response[resp_pos], read_data);
             resp_pos += 4u;
-        } else {
-            check_write = dap_write_needs_rdbuff_check(transfer_request);
         }
     }
 
-    if ((transfer_response == DAP_TRANSFER_OK) && check_write) {
-        link_target_status_t status = dap_check_write_with_retry();
-
-        transfer_response = dap_status_from_target(status);
-    }
-
-    dap_put_u16(&response[1], transfer_index);
+    link_put_u16(&response[1], transfer_index);
     response[3] = transfer_response;
     return (uint8_t)resp_pos;
 }
@@ -669,18 +586,33 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
     cmd = request[0];
     response[0] = cmd;
 
-#if LINK_BLE_ENABLE
     if (cmd == ID_DAP_CONNECT) {
-        if (!link_session_claim(LINK_OWNER_USB)) { response[1] = 0; return 2; }
+        if (!link_session_claim(LINK_OWNER_USB)) {
+            response[1] = 0;
+            return 2;
+        }
     } else if (cmd == ID_DAP_DISCONNECT) {
-        if (link_session_owner() != LINK_OWNER_USB) { response[1] = DAP_OK; return 2; }
+        if (link_session_owner() != LINK_OWNER_USB) {
+            response[1] = DAP_OK;
+            return 2;
+        }
     } else if ((cmd >= ID_DAP_TRANSFER && cmd <= ID_DAP_SWD_SEQUENCE) &&
                link_session_owner() != LINK_OWNER_USB) {
-        if (cmd == ID_DAP_TRANSFER) { response[1]=0; response[2]=DAP_TRANSFER_ERROR; return 3; }
-        if (cmd == ID_DAP_TRANSFER_BLOCK) { response[1]=0; response[2]=0; response[3]=DAP_TRANSFER_ERROR; return 4; }
-        response[1] = DAP_ERROR; return 2;
+        if (cmd == ID_DAP_TRANSFER) {
+            response[1] = 0;
+            response[2] = DAP_TRANSFER_ERROR;
+            return 3;
+        }
+        if (cmd == ID_DAP_TRANSFER_BLOCK) {
+            response[1] = 0;
+            response[2] = 0;
+            response[3] = DAP_TRANSFER_ERROR;
+            return 4;
+        }
+        response[1] = DAP_ERROR;
+        return 2;
     }
-#endif
+
     switch (cmd) {
     case ID_DAP_INFO:
         return dap_cmd_info(request, request_len, response, response_size);
@@ -691,25 +623,22 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
         if ((request_len >= 2u) && (request[1] != 0u) && (request[1] != DAP_PORT_SWD)) {
             dap_connected = DAP_PORT_DISABLED;
             response[1] = DAP_PORT_DISABLED;
-#if LINK_BLE_ENABLE
             link_session_release(LINK_OWNER_USB);
-#endif
             return 2;
         }
-#if !LINK_BLE_ENABLE
-        (void)target_arm_swd_connect();
-#endif
         {
             uint32_t idcode = 0;
-#if LINK_BLE_ENABLE
             uint32_t start = link_ble_now_ms();
             link_target_status_t status;
+
             target_arm_swd_ble_attach_cancel();
             do {
                 status = target_arm_swd_ble_attach(&idcode);
-                /* Callbacks only queue data. BLE programmer runs in outer loop. */
+                /* Keep BLE TMOS responsive while probing SWD during USB connect. */
                 TMOS_SystemProcess();
-                if (status != LINK_TARGET_WAIT) break;
+                if (status != LINK_TARGET_WAIT) {
+                    break;
+                }
             } while ((uint32_t)(link_ble_now_ms() - start) < 250u);
             target_arm_swd_ble_attach_cancel();
             /* Keep SWD port open even if the target is held in reset (e.g.
@@ -717,27 +646,11 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
             (void)status;
             dap_connected = DAP_PORT_SWD;
             response[1] = DAP_PORT_SWD;
-#else
-            link_target_status_t status = target_arm_swd_read_idcode(&idcode);
-
-            if (status == LINK_TARGET_OK) {
-                status = target_arm_swd_dap_calibrate_write_phase();
-            }
-            if (status == LINK_TARGET_OK) {
-                dap_connected = DAP_PORT_SWD;
-                response[1] = DAP_PORT_SWD;
-            } else {
-                dap_connected = DAP_PORT_DISABLED;
-                response[1] = DAP_PORT_DISABLED;
-            }
-#endif
         }
         return 2;
     case ID_DAP_DISCONNECT:
         target_arm_swd_disconnect();
-#if LINK_BLE_ENABLE
         link_session_release(LINK_OWNER_USB);
-#endif
         dap_connected = DAP_PORT_DISABLED;
         response[1] = 0;
         return 2;
@@ -751,7 +664,7 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
         return 0;
     case ID_DAP_WRITE_ABORT:
         if (request_len >= 6u) {
-            link_target_status_t status = target_arm_swd_dap_transfer(0x00, dap_get_u32(&request[2]), 0);
+            link_target_status_t status = target_arm_swd_dap_transfer(0x00, link_get_u32(&request[2]), 0);
 
             response[1] = ((status == LINK_TARGET_OK) || (status == LINK_TARGET_FAULT)) ? DAP_OK : DAP_ERROR;
         } else {
@@ -760,7 +673,7 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
         return 2;
     case ID_DAP_DELAY:
         if (request_len >= 3u) {
-            dap_delay_us(dap_get_u16(&request[1]));
+            dap_delay_us(link_get_u16(&request[1]));
         }
         response[1] = DAP_OK;
         return 2;
@@ -772,7 +685,7 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
         if (request_len >= 7u) {
             uint8_t pin_out = request[1];
             uint8_t pin_sel = request[2];
-            uint32_t wait_us = dap_get_u32(&request[3]);
+            uint32_t wait_us = link_get_u32(&request[3]);
             uint8_t pins = target_arm_swd_swj_pins(pin_out, pin_sel);
 
             if (wait_us > 3000000u) {
@@ -783,9 +696,7 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
                     uint16_t step = (wait_us > 1000u) ? 1000u : (uint16_t)wait_us;
                     dap_delay_us(step);
                     wait_us -= step;
-#if LINK_BLE_ENABLE
                     TMOS_SystemProcess();
-#endif
                     pins = target_arm_swd_swj_pins(0, 0);
                 }
             }
@@ -796,7 +707,7 @@ uint8_t cmsis_dap_process_packet(const uint8_t *request, uint16_t request_len,
         return 2;
     case ID_DAP_SWJ_CLOCK:
         if (request_len >= 5u) {
-            target_arm_swd_set_clock(dap_get_u32(&request[1]));
+            target_arm_swd_set_clock(link_get_u32(&request[1]));
         }
         response[1] = 0;
         return 2;

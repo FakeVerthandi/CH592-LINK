@@ -3,8 +3,7 @@
 #include "link_board.h"
 #include "link_swd_delay.h"
 
-#if LINK_USB_USE_CHERRYUSB
-/* Only this module owns PA4 mode. Data bits reuse the selected direction. */
+/* Only this module owns SWDIO direction. Data bits reuse the selected direction. */
 static uint8_t link_board_swd_dio_mode = 2u; /* 0=input, 1=output, 2=unknown */
 
 LINK_SWD_RAM_CODE static void link_board_swd_dio_config_output(void)
@@ -16,7 +15,6 @@ LINK_SWD_RAM_CODE static void link_board_swd_dio_config_output(void)
         link_board_swd_dio_mode = 1u;
     }
 }
-#endif
 
 static void link_board_release_link_pins_to_gpio(void)
 {
@@ -200,17 +198,13 @@ LINK_SWD_RAM_CODE uint32_t link_board_swd_spi_read_u32(void)
 
 LINK_SWD_RAM_CODE static void link_board_swd_dio_config_floating_input(void)
 {
-#if LINK_USB_USE_CHERRYUSB
     if (link_board_swd_dio_mode == 0u) {
         return;
     }
-#endif
     R32_PA_PU &= ~LINK_SWD_DIO_PIN;
     R32_PA_PD_DRV &= ~LINK_SWD_DIO_PIN;
     R32_PA_DIR &= ~LINK_SWD_DIO_PIN;
-#if LINK_USB_USE_CHERRYUSB
     link_board_swd_dio_mode = 0u;
-#endif
 }
 
 void link_board_init(void)
@@ -224,9 +218,7 @@ void link_board_init(void)
     /* Latch SCK (PA13) LOW to match SPI Mode 0 idle state before enabling OE. */
     GPIOA_ResetBits(LINK_SWD_CLK_PIN);
     GPIOA_ModeCfg(LINK_SWD_CLK_PIN, GPIO_ModeOut_PP_5mA);
-#if LINK_USB_USE_CHERRYUSB
     link_board_swd_dio_mode = 2u;
-#endif
     link_board_swd_spi_rx_pin_enable();
 
     sys_safe_access_enable();
@@ -242,10 +234,7 @@ void link_board_init(void)
     /* Keep the external target SWD bus on regular GPIOs. */
     GPIOA_SetBits(LINK_SWD_CLK_PIN | LINK_SWD_DIO_PIN);
     GPIOA_ModeCfg(LINK_SWD_CLK_PIN, GPIO_ModeOut_PP_5mA);
-
-#if LINK_USB_USE_CHERRYUSB
     link_board_swd_dio_mode = 2u;
-#endif
     /* Standard SWD actively drives both high and low, then releases for reads. */
     R32_PA_OUT |= LINK_SWD_DIO_PIN;
     link_board_swd_dio_config_floating_input();
@@ -269,25 +258,13 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_dio_get(void)
 LINK_SWD_RAM_CODE void link_board_swd_dio_drive_high(void)
 {
     R32_PA_OUT |= LINK_SWD_DIO_PIN;
-#if LINK_USB_USE_CHERRYUSB
     link_board_swd_dio_config_output();
-#else
-    R32_PA_PU &= ~LINK_SWD_DIO_PIN;
-    R32_PA_PD_DRV &= ~LINK_SWD_DIO_PIN;
-    R32_PA_DIR |= LINK_SWD_DIO_PIN;
-#endif
 }
 
 LINK_SWD_RAM_CODE void link_board_swd_dio_drive_low(void)
 {
     R32_PA_CLR = LINK_SWD_DIO_PIN;
-#if LINK_USB_USE_CHERRYUSB
     link_board_swd_dio_config_output();
-#else
-    R32_PA_PU &= ~LINK_SWD_DIO_PIN;
-    R32_PA_PD_DRV &= ~LINK_SWD_DIO_PIN;
-    R32_PA_DIR |= LINK_SWD_DIO_PIN;
-#endif
 }
 
 LINK_SWD_RAM_CODE void link_board_swd_dio_force_high(void)
@@ -312,8 +289,7 @@ void link_board_target_nrst_set(uint8_t high_level)
     }
 }
 
-#if LINK_BLE_ENABLE && LINK_BLE_SWD_WORD_IO
-/* BLE 32-bit payload. Keep the GPIO and shift operations in the RISC-V loop. */
+/* Fast word IO helpers for GPIO fallback and turnaround/parity bit phases. */
 static inline __attribute__((always_inline)) void swd_word_clock(uint16_t half_us)
 {
     link_swd_half_delay(half_us);
@@ -330,46 +306,58 @@ static inline __attribute__((always_inline)) void swd_word_clock(uint16_t half_u
 
 LINK_SWD_SOFT_RAM_CODE void link_board_swd_write_bits_fast(uint32_t value, uint8_t bit_count, uint16_t half_us)
 {
-    if (!bit_count) return;
-    if (value & 1u) link_board_swd_dio_drive_high();
-    else link_board_swd_dio_drive_low();
+    if (!bit_count) {
+        return;
+    }
+    if (value & 1u) {
+        link_board_swd_dio_drive_high();
+    } else {
+        link_board_swd_dio_drive_low();
+    }
     for (;;) {
         swd_word_clock(half_us);
-        if (--bit_count == 0u) break;
+        if (--bit_count == 0u) {
+            break;
+        }
         value >>= 1;
-        if (value & 1u) R32_PA_OUT |= LINK_SWD_DIO_PIN;
-        else R32_PA_CLR = LINK_SWD_DIO_PIN;
+        if (value & 1u) {
+            R32_PA_OUT |= LINK_SWD_DIO_PIN;
+        } else {
+            R32_PA_CLR = LINK_SWD_DIO_PIN;
+        }
     }
 }
 
 LINK_SWD_SOFT_RAM_CODE void link_board_swd_idle_low_fast(uint8_t cycles, uint16_t half_us)
 {
-    if (!cycles) return;
+    if (!cycles) {
+        return;
+    }
     link_board_swd_dio_drive_low();
     do {
         swd_word_clock(half_us);
     } while (--cycles);
 }
 
+#if !CONFIG_SWD_HW_SPI
 LINK_SWD_SOFT_RAM_CODE uint32_t link_board_swd_read_word_early(uint16_t half_us)
 {
     uint32_t value = 0;
     unsigned remaining;
+
     for (remaining = 32; remaining != 0; --remaining) {
         uint32_t sample;
         link_swd_half_delay(half_us);
         R32_PA_OUT |= LINK_SWD_CLK_PIN;
-        /* The target updates SWDIO on the rising edge. Keep a small settling
-         * window in place of the old GPIO wrapper call/return instructions. */
         __asm__ volatile ("nop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop" ::: "memory");
         sample = R32_PA_PIN;
         link_swd_half_delay(half_us);
         R32_PA_CLR = LINK_SWD_CLK_PIN;
-        /* Samples arrive LSB first. A fixed shift avoids tracking bit position. */
         value = (value >> 1) | ((sample & LINK_SWD_DIO_PIN) ? 0x80000000u : 0u);
     }
     return value;
 }
+#endif
 
 static inline __attribute__((always_inline)) uint32_t swd_parity32(uint32_t x)
 {
@@ -383,6 +371,7 @@ LINK_SWD_RAM_CODE static __attribute__((noinline)) void swd_fast_write_bits(uint
 {
     uint32_t base = R32_PA_OUT & ~(LINK_SWD_CLK_PIN | LINK_SWD_DIO_PIN);
     uint32_t d = base | ((value & 1u) ? LINK_SWD_DIO_PIN : 0u);
+
     R32_PA_OUT = d;
     link_board_swd_dio_config_output();
     for (;;) {
@@ -390,7 +379,9 @@ LINK_SWD_RAM_CODE static __attribute__((noinline)) void swd_fast_write_bits(uint
         R32_PA_OUT = d | LINK_SWD_CLK_PIN;
         __asm__ volatile ("nop\n\tnop\n\tnop\n\tnop" ::: "memory");
         R32_PA_OUT = d;
-        if (--bits == 0u) break;
+        if (--bits == 0u) {
+            break;
+        }
         value >>= 1;
         d = base | ((value & 1u) ? LINK_SWD_DIO_PIN : 0u);
         R32_PA_OUT = d;
@@ -400,6 +391,7 @@ LINK_SWD_RAM_CODE static __attribute__((noinline)) void swd_fast_write_bits(uint
 LINK_SWD_RAM_CODE static __attribute__((noinline)) void swd_fast_clock_only(uint8_t cycles)
 {
     uint32_t base = R32_PA_OUT & ~LINK_SWD_CLK_PIN;
+
     while (cycles--) {
         __asm__ volatile ("nop\n\tnop" ::: "memory");
         R32_PA_OUT = base | LINK_SWD_CLK_PIN;
@@ -413,6 +405,7 @@ LINK_SWD_RAM_CODE static __attribute__((noinline)) uint32_t swd_fast_read_bits_l
     uint32_t base = R32_PA_OUT & ~LINK_SWD_CLK_PIN;
     uint32_t val = 0;
     uint8_t rem = bits;
+
     while (rem--) {
         uint32_t sample;
         __asm__ volatile ("nop\n\tnop\n\tnop" ::: "memory");
@@ -432,7 +425,9 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_write(uint8_t req, uint32_t val
 #if CONFIG_SWD_HW_SPI
     link_board_swd_spi_write_byte(req);
     link_board_swd_spi_rx_pin_enable();
-    if (trn) swd_fast_clock_only(trn);
+    if (trn) {
+        swd_fast_clock_only(trn);
+    }
     ack = (uint8_t)swd_fast_read_bits_lsb(3u);
     if (ack != 1u) {
         swd_fast_clock_only(wtrn ? wtrn : 1u);
@@ -440,7 +435,9 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_write(uint8_t req, uint32_t val
         link_board_swd_spi_rx_pin_enable();
         return ack;
     }
-    if (wtrn) swd_fast_clock_only(wtrn);
+    if (wtrn) {
+        swd_fast_clock_only(wtrn);
+    }
     link_board_swd_spi_write_u32(value);
     /* Bit 0 = parity, bit 1 = 1 idle low clock before next START bit. */
     swd_fast_write_bits(swd_parity32(value), 2u);
@@ -448,7 +445,9 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_write(uint8_t req, uint32_t val
 #else
     swd_fast_write_bits(req, 8u);
     link_board_swd_dio_config_floating_input();
-    if (trn) swd_fast_clock_only(trn);
+    if (trn) {
+        swd_fast_clock_only(trn);
+    }
     ack = (uint8_t)swd_fast_read_bits_lsb(3u);
     if (ack != 1u) {
         swd_fast_clock_only(wtrn ? wtrn : 1u);
@@ -456,7 +455,9 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_write(uint8_t req, uint32_t val
         link_board_swd_dio_config_floating_input();
         return ack;
     }
-    if (wtrn) swd_fast_clock_only(wtrn);
+    if (wtrn) {
+        swd_fast_clock_only(wtrn);
+    }
     swd_fast_write_bits(value, 32u);
     /* Bit 0 = parity, bit 1 = 1 idle low clock before next START bit. */
     swd_fast_write_bits(swd_parity32(value), 2u);
@@ -473,7 +474,9 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_read(uint8_t req, uint32_t *out
 #if CONFIG_SWD_HW_SPI
     link_board_swd_spi_write_byte(req);
     link_board_swd_spi_rx_pin_enable();
-    if (trn) swd_fast_clock_only(trn);
+    if (trn) {
+        swd_fast_clock_only(trn);
+    }
     ack = (uint8_t)swd_fast_read_bits_lsb(3u);
     if (ack != 1u) {
         swd_fast_clock_only(turn_to_host);
@@ -496,7 +499,9 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_read(uint8_t req, uint32_t *out
 #else
     swd_fast_write_bits(req, 8u);
     link_board_swd_dio_config_floating_input();
-    if (trn) swd_fast_clock_only(trn);
+    if (trn) {
+        swd_fast_clock_only(trn);
+    }
     ack = (uint8_t)swd_fast_read_bits_lsb(3u);
     if (ack != 1u) {
         swd_fast_clock_only(turn_to_host);
@@ -518,5 +523,3 @@ LINK_SWD_RAM_CODE uint8_t link_board_swd_fast_ap_read(uint8_t req, uint32_t *out
     return 1u;
 #endif
 }
-
-#endif

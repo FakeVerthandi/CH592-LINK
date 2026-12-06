@@ -1,25 +1,19 @@
 #include "CH59x_common.h"
-
-#include "link_board.h"
-#include "link_protocol.h"
-#include "link_target.h"
-#include "link_usb.h"
-#if LINK_BLE_ENABLE
 #include "HAL.h"
+
 #include "link_ble.h"
+#include "link_board.h"
+#include "link_usb.h"
+#include "target_arm_swd.h"
+
 __attribute__((aligned(4))) uint32_t MEM_BUF[BLE_MEMHEAP_SIZE / 4];
-#endif
 
 static void link_main_loop(void)
 {
     while (1) {
-#if LINK_BLE_ENABLE
         TMOS_SystemProcess();
         link_ble_poll();
-#endif
         link_usb_poll();
-        link_protocol_poll();
-        link_target_poll();
     }
 }
 
@@ -39,14 +33,13 @@ int main(void)
 #endif
 
     link_board_init();
-    link_protocol_init();
-    link_target_init();
-#if LINK_BLE_ENABLE
+    target_arm_swd_init();
+
     CH59x_BLEInit();
     HAL_Init();
     GAPRole_PeripheralInit();
     link_ble_init();
-#endif
+
     link_usb_init();
 
     link_main_loop();
